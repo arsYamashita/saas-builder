@@ -1,0 +1,46 @@
+version: 2
+
+# 脆弱性の修正 PR（security updates）は、リポジトリ設定で Dependabot alerts と
+# security updates を有効にしたときだけ作られる。このファイルだけでは動かない。
+# バージョン更新は種類ごとに1本の PR へまとめ、メジャー更新が枠を埋めて
+# 修正の PR が出なくなるのを防ぐ。
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Tokyo
+    open-pull-requests-limit: 5
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      minor-and-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      major:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - major
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Tokyo
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"
