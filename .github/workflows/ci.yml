@@ -66,6 +66,28 @@ jobs:
       - run: git fetch origin main --quiet
       - run: npm run security:gate
 
+  dependency-audit:
+    name: Dependency Audit (npm audit, production high+)
+    runs-on: ubuntu-latest
+    steps:
+      # lockfile だけで監査するので npm ci は要らない。
+      # high 以上の本番依存の脆弱性で失敗する。直せない既知の件は
+      # .github/npm-audit-allowlist.json に理由と期限を書いて期限まで許可する。
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
+      - name: Self-test the audit gate
+        run: node --test .github/scripts/npm-audit-gate.selftest.mjs
+      - name: Check for known vulnerabilities (production, high+)
+        run: node .github/scripts/npm-audit-gate.mjs --level high --allowlist .github/npm-audit-allowlist.json
+      - name: Report all vulnerabilities including dev (non-blocking)
+        if: always()
+        run: npm audit --package-lock-only --workspaces --include-workspace-root || echo "::warning::開発依存を含めると脆弱性がある（この手順は止めない）"
+
   schema-drift-gate:
     name: Schema Drift Gate (structural)
     runs-on: ubuntu-latest
