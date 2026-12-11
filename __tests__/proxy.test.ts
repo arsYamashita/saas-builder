@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
-import { middleware } from "../middleware";
+import { proxy } from "../proxy";
 
 const AUTH_COOKIE = "sb-project-auth-token";
 const APP_URL = "https://app.example.com";
@@ -25,7 +25,7 @@ function makeRequest(opts: {
   });
 }
 
-describe("middleware CSRF/Origin check", () => {
+describe("proxy (旧 middleware) CSRF/Origin check", () => {
   const originalAppUrl = process.env.NEXT_PUBLIC_APP_URL;
 
   beforeEach(() => {
@@ -38,7 +38,7 @@ describe("middleware CSRF/Origin check", () => {
 
   it("rejects unauthenticated API requests with 401 (unrelated to CSRF)", async () => {
     const req = makeRequest({ path: "/api/projects", method: "POST" });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(401);
   });
 
@@ -52,7 +52,7 @@ describe("middleware CSRF/Origin check", () => {
       authed: true,
       origin: null,
     });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(403);
   });
 
@@ -63,7 +63,7 @@ describe("middleware CSRF/Origin check", () => {
       authed: true,
       origin: "https://evil.example.com",
     });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(403);
   });
 
@@ -74,7 +74,7 @@ describe("middleware CSRF/Origin check", () => {
       authed: true,
       origin: APP_URL,
     });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(200);
   });
 
@@ -85,7 +85,7 @@ describe("middleware CSRF/Origin check", () => {
       authed: true,
       origin: null,
     });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(200);
   });
 
@@ -97,7 +97,7 @@ describe("middleware CSRF/Origin check", () => {
       authed: true,
       origin: "https://app.example.com",
     });
-    const res = middleware(req);
+    const res = proxy(req);
     expect(res.status).toBe(403);
   });
 });
