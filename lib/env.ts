@@ -24,16 +24,16 @@ import { z } from "zod";
  */
 const baseEnvSchema = z.object({
   NEXT_PUBLIC_SUPABASE_URL: z
-    .string({ required_error: "NEXT_PUBLIC_SUPABASE_URL is required" })
+    .string({ error: (issue) => (issue.input === undefined ? "NEXT_PUBLIC_SUPABASE_URL is required" : undefined) })
     .url("NEXT_PUBLIC_SUPABASE_URL must be a valid URL"),
   NEXT_PUBLIC_SUPABASE_ANON_KEY: z
-    .string({ required_error: "NEXT_PUBLIC_SUPABASE_ANON_KEY is required" })
+    .string({ error: (issue) => (issue.input === undefined ? "NEXT_PUBLIC_SUPABASE_ANON_KEY is required" : undefined) })
     .min(1, "NEXT_PUBLIC_SUPABASE_ANON_KEY is required"),
   SUPABASE_SERVICE_ROLE_KEY: z
-    .string({ required_error: "SUPABASE_SERVICE_ROLE_KEY is required" })
+    .string({ error: (issue) => (issue.input === undefined ? "SUPABASE_SERVICE_ROLE_KEY is required" : undefined) })
     .min(1, "SUPABASE_SERVICE_ROLE_KEY is required"),
   NEXT_PUBLIC_APP_URL: z
-    .string({ required_error: "NEXT_PUBLIC_APP_URL is required" })
+    .string({ error: (issue) => (issue.input === undefined ? "NEXT_PUBLIC_APP_URL is required" : undefined) })
     .url("NEXT_PUBLIC_APP_URL must be a valid URL"),
 
   STRIPE_SECRET_KEY: z.string().min(1).optional(),
