@@ -236,6 +236,24 @@ name mismatches).
   PR. See `docs/schema-drift-guide.md`, "Two-stage rollout", for why new
   targets should start in `"mode": "warning"` before promoting to `"hard"`.
 
+## 11. CSRF: exact Origin match on state-changing API requests **[manual review + tested]**
+
+`middleware.ts` rejects non-GET `/api/*` requests (for the protected
+prefixes) unless the `Origin` header equals the origin of
+`NEXT_PUBLIC_APP_URL` exactly. Compare against `new URL(appUrl).origin`
+with `===`. Never use `startsWith`, `includes` or `endsWith` on Origin,
+Referer or Host values: a prefix match lets
+`https://app.example.com.evil.example` and `https://app.example.com:8443`
+through.
+
+- Missing Origin, missing or unparseable `NEXT_PUBLIC_APP_URL`, and a
+  non-http(s) `NEXT_PUBLIC_APP_URL` (whose origin serializes to `"null"`)
+  all fail closed with 403.
+- `NEXT_PUBLIC_APP_URL` may carry a trailing slash or path; only its
+  origin is used.
+- **KB**: `[[nextjs_middleware_csrf_origin_bypass]]`
+- **Tests**: `__tests__/middleware.test.ts`
+
 ---
 
 ## Reserved links (未実施 dependencies — do not duplicate)
