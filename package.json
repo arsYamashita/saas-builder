@@ -10,7 +10,6 @@
     "build": "next build",
     "prebuild": "tsx scripts/prebuild-gate.ts",
     "start": "next start",
-    "lint": "next lint",
     "test": "playwright test",
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
@@ -46,7 +45,7 @@
     "@saas/secret-guard": "*",
     "@anthropic-ai/sdk": "^0.110.0",
     "@google/generative-ai": "^0.21.0",
-    "@hookform/resolvers": "^3.9.0",
+    "@hookform/resolvers": "^5.9.2",
     "@radix-ui/react-slot": "^1.2.4",
     "@supabase/ssr": "^0.5.0",
     "@supabase/supabase-js": "^2.45.0",
@@ -55,14 +54,14 @@
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.0",
     "lucide-react": "^0.400.0",
-    "next": "15.5.28",
+    "next": "16.5.1",
     "pdf-parse": "^2.4.5",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
     "react-hook-form": "^7.52.0",
     "stripe": "^16.0.0",
     "tailwind-merge": "^2.4.0",
-    "zod": "^3.23.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@playwright/test": "^1.45.0",

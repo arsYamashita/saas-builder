@@ -22,18 +22,23 @@ import { z } from "zod";
  * would break that design. Upstash Redis is optional too — lib/rate-limit.ts
  * falls back to an in-memory limiter for local development.
  */
+// 必須の4つは { message } で「〜 is required」を出す。zod 4 で無くなった
+// required_error の代わり。scripts/create-app.ts がこのファイルを生成アプリへ
+// そのまま写し、生成アプリは zod 3 のままなので、zod 3 と 4 の両方が受け付ける
+// 書き方にしている。環境変数は文字列か未設定しか来ないため、この文言が出るのは
+// 未設定のときだけになる。
 const baseEnvSchema = z.object({
   NEXT_PUBLIC_SUPABASE_URL: z
-    .string({ required_error: "NEXT_PUBLIC_SUPABASE_URL is required" })
+    .string({ message: "NEXT_PUBLIC_SUPABASE_URL is required" })
     .url("NEXT_PUBLIC_SUPABASE_URL must be a valid URL"),
   NEXT_PUBLIC_SUPABASE_ANON_KEY: z
-    .string({ required_error: "NEXT_PUBLIC_SUPABASE_ANON_KEY is required" })
+    .string({ message: "NEXT_PUBLIC_SUPABASE_ANON_KEY is required" })
     .min(1, "NEXT_PUBLIC_SUPABASE_ANON_KEY is required"),
   SUPABASE_SERVICE_ROLE_KEY: z
-    .string({ required_error: "SUPABASE_SERVICE_ROLE_KEY is required" })
+    .string({ message: "SUPABASE_SERVICE_ROLE_KEY is required" })
     .min(1, "SUPABASE_SERVICE_ROLE_KEY is required"),
   NEXT_PUBLIC_APP_URL: z
-    .string({ required_error: "NEXT_PUBLIC_APP_URL is required" })
+    .string({ message: "NEXT_PUBLIC_APP_URL is required" })
     .url("NEXT_PUBLIC_APP_URL must be a valid URL"),
 
   STRIPE_SECRET_KEY: z.string().min(1).optional(),
