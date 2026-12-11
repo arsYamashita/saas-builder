@@ -2,7 +2,9 @@
 // Guard: requireAuth + requireTenantMember
 // Audit: なし (subscription.created は webhook 側で記録)
 //
-// body: { tenantId, planId, successUrl, cancelUrl, attemptId? }
+// body: { tenantId, planId, successUrl?, cancelUrl?, attemptId? }
+// successUrl / cancelUrl は "/" で始まるパスか、アプリと同じオリジンの URL
+// だけを受け取る（lib/return-url.ts）。それ以外は 400。
 //
 // Uses the hardened @/lib/payments module (not a local Stripe client) for
 // idempotency-key support per docs/rules/06-api-rules.md, "Payments
@@ -16,6 +18,7 @@ import {
   GuardError,
 } from "@/lib/guards";
 import { getStripeClient, buildIdempotencyKey } from "@/lib/payments";
+import { getAppOrigin, resolveReturnUrl } from "@/lib/return-url";
 
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -31,6 +34,26 @@ export async function POST(req: Request) {
 
     if (attemptId !== undefined && !ATTEMPT_ID_PATTERN.test(attemptId)) {
       throw new GuardError(400, "attemptId must match [A-Za-z0-9_-]{1,64}");
+    }
+
+    // 戻り先はアプリ自身のオリジンの中に限る（外のサイトへ送らせない）。
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL;
+    const appOrigin = getAppOrigin(appUrl);
+    const successReturnUrl = resolveReturnUrl(
+      successUrl,
+      appOrigin,
+      `${appUrl}/checkout/success`
+    );
+    const cancelReturnUrl = resolveReturnUrl(
+      cancelUrl,
+      appOrigin,
+      `${appUrl}/checkout/cancel`
+    );
+    if (!successReturnUrl || !cancelReturnUrl) {
+      throw new GuardError(
+        400,
+        "successUrl and cancelUrl must be a path starting with / or a URL on this app's origin"
+      );
     }
 
     await requireTenantMember(authUser.id, tenantId);
@@ -85,8 +108,8 @@ export async function POST(req: Request) {
       {
         mode: "subscription",
         line_items: [{ price: plan.stripe_price_id, quantity: 1 }],
-        success_url: successUrl || `${process.env.NEXT_PUBLIC_APP_URL}/checkout/success`,
-        cancel_url: cancelUrl || `${process.env.NEXT_PUBLIC_APP_URL}/checkout/cancel`,
+        success_url: successReturnUrl,
+        cancel_url: cancelReturnUrl,
         metadata: {
           tenant_id: tenantId,
           app_user_id: authUser.id,
