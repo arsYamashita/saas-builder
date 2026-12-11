@@ -30,7 +30,8 @@ export type AiFailureReason =
   | "json_parse_error"
   | "refusal"
   | "selector_missing"
-  | "source_moved";
+  | "source_moved"
+  | "unsourced_numeric";
 
 export interface AiFailureEvent {
   pipeline: string;
