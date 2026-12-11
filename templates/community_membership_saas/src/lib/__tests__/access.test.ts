@@ -10,7 +10,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // ─── Mock setup ───
 
 const mockSelect = vi.fn();
-const mockFrom = vi.fn(() => ({
+// 戻り値は unknown にする。setupMockResponses() が呼び出しごとに
+// 形の違うチェーン（.single() で終わる物と await できる物）を返すため。
+const mockFrom = vi.fn<(table: string) => unknown>(() => ({
   select: mockSelect,
 }));
 
