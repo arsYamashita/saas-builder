@@ -48,6 +48,10 @@
  *     top of the builder's own supabase/migrations/ (those model the
  *     BUILDER's internal DB — projects, generation_runs — a different
  *     schema entirely, and would collide table names if copied in too).
+ *     The repo's own tsconfig.json excludes templates/, so template type
+ *     errors (test files included) only surface in the generated app.
+ *     scripts/__tests__/create-app-template-typecheck.test.ts generates
+ *     every templates/<key> app and runs tsc --noEmit on it as the guard.
  */
 import fs from "node:fs";
 import path from "node:path";

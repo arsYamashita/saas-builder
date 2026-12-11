@@ -139,7 +139,11 @@ jobs:
 
   playwright:
     name: Playwright Smoke Tests
-    runs-on: ubuntu-latest
+    # ubuntu-latest は 2026年10月から Ubuntu 26.04 になり、Playwright 1.58.2 は
+    # 26.04 にブラウザを入れられない（"Playwright does not support chromium on
+    # ubuntu26.04-x64"）。最後に通っていた 24.04 に固定する。Playwright を 1.61
+    # 以上に上げたら ubuntu-latest に戻してよい。
+    runs-on: ubuntu-24.04
     needs: [typecheck, unit-tests]
     env:
       NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
