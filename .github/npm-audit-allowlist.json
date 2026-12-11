@@ -1,23 +1,4 @@
 {
   "_comment": "npm-audit-gate.mjs が期限まで警告にとどめる勧告。期限が過ぎると CI が失敗する。項目を足すときは reason と expires を必ず書く。",
-  "entries": [
-    {
-      "id": "GHSA-6g55-p6wh-862q",
-      "package": "postcss",
-      "reason": "next 15 系が postcss 8.4.31 を固定している。直すには next 16 へのメジャー更新が必要。ビルド時に自前の CSS を処理するときだけ使われる。",
-      "expires": "2027-01-31"
-    },
-    {
-      "id": "GHSA-r28c-9q8g-f849",
-      "package": "postcss",
-      "reason": "上と同じ（next 15 が固定している postcss 8.4.31）。",
-      "expires": "2027-01-31"
-    },
-    {
-      "id": "GHSA-mrhx-c7xc-m3w5",
-      "package": "zod",
-      "reason": "修正は zod 4 のメジャー更新だけ。本体と packages/gov-doc-engine の16ファイルで使っており、移行は別の PR にする。",
-      "expires": "2027-01-31"
-    }
-  ]
+  "entries": []
 }
