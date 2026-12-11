@@ -50,15 +50,36 @@ export function proxy(req: NextRequest) {
   // treated as trusted — otherwise requests without an Origin header (e.g.
   // some cross-site form POSTs) bypass the check entirely.
   // See [[nextjs_middleware_csrf_origin_bypass]].
+  // The Origin header must equal the configured app origin exactly. A prefix
+  // match (startsWith) let look-alike origins such as
+  // "https://app.example.com.evil.example" or "https://app.example.com:8443"
+  // through.
   if (pathname.startsWith("/api/") && req.method !== "GET") {
     const origin = req.headers.get("origin");
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL;
-    if (!origin || !appUrl || !origin.startsWith(appUrl)) {
+    const allowedOrigin = toOrigin(process.env.NEXT_PUBLIC_APP_URL);
+    if (!origin || !allowedOrigin || origin !== allowedOrigin) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
   }
 
   return NextResponse.next();
+}
+
+// Serialized origin (scheme://host[:port]) of the configured app URL, or null
+// when it is missing or not a parseable http(s) URL (fail closed). Browsers
+// send the Origin header in exactly this serialized form, so the header is
+// compared as a string instead of being parsed leniently.
+function toOrigin(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
 }
 
 export const config = {
