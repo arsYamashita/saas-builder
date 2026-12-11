@@ -105,7 +105,7 @@ describe("proxy (旧 middleware) CSRF/Origin check", () => {
   // 許可した URL で始まる別のオリジンが通っていた。
   describe("Origin は許可したオリジンと完全に一致したときだけ通す", () => {
     function post(origin: string | null) {
-      return middleware(
+      return proxy(
         makeRequest({ path: "/api/projects", method: "POST", authed: true, origin })
       );
     }
@@ -165,7 +165,7 @@ describe("proxy (旧 middleware) CSRF/Origin check", () => {
         method: "POST",
         headers,
       });
-      expect(middleware(req).status).toBe(403);
+      expect(proxy(req).status).toBe(403);
     });
 
     it("許可の URL が URL として読めないときは 403 (fail closed)", () => {
