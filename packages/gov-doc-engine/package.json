@@ -6,15 +6,15 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.110.0",
+    "@anthropic-ai/sdk": "^1.18.0",
     "@saas/llm-guard": "*",
-    "diff": "^7.0.0",
-    "js-yaml": "^4.1.1",
-    "node-html-parser": "^6.1.13",
+    "diff": "^9.0.0",
+    "js-yaml": "^5.5.1",
+    "node-html-parser": "^9.0.16",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/diff": "^7.0.2",
+    "@types/diff": "^8.0.0",
     "@types/js-yaml": "^4.0.9"
   }
 }
