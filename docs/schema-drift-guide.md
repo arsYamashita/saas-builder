@@ -35,6 +35,16 @@ same-family symptom in the Firestore world as `aria_app_collection_drift`
    `REFERENCES auth.users(id)` — a throwaway Postgres has no Supabase
    platform installed, so this FK target doesn't exist without it).
 
+   supabase CLI のバージョンは 2.115.0 に固定している（環境変数
+   `SCHEMA_DRIFT_SUPABASE_CLI_VERSION` で変えられる）。以前は `@latest`
+   を使っていたため、2026年11月の CLI 3.x で出力の整形と型が変わり、
+   マイグレーションが同じでもこの検査が落ちていた。2.118.0 以降も TLS
+   必須、整形なし、`ComputedFields` の追加で出力が変わる。CLI を上げる
+   ときは、snapshot をその CLI で作り直して同じコミットに入れる。
+   2.115.0 は `postgres-meta` を Docker で動かすので、Mac の手元では
+   コンテナから DB に届かないことがある。その場合は Linux のコンテナ
+   の中から実行する。
+
 2. **Commit the generated snapshot** (`<template>/src/types/database.generated.ts`)
    — this is the literal, mechanically-produced source of truth. Never
    hand-edit it.
