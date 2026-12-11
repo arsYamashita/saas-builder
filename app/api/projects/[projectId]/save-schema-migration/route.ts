@@ -11,7 +11,10 @@ type Props = {
 function buildMigrationFilePath(projectId: string) {
   const timestamp = new Date()
     .toISOString()
-    .replace(/[-:TZ.]/g, "")
+    // 文字の集合をハイフンから書き始めると、Tailwind がこの正規表現を
+    // 任意プロパティのクラスと読み違え、Next 16 の CSS 解析がビルドで落ちる。
+    // 同じ文字の集合を、ピリオドから始まる順で書いている。
+    .replace(/[.:TZ-]/g, "")
     .slice(0, 14);
 
   return `supabase/migrations/${timestamp}_${projectId.slice(0, 8)}_generated_schema.sql`;

@@ -157,6 +157,35 @@ describe("create-app scaffold — @saas/* workspace package generation", () => {
     }
   });
 
+  it("generated next version satisfies every copied @saas/* package's next peerDependency", () => {
+    // packages/auth の peerDependencies を next 16 だけにすると、next 15 に
+    // 固定した生成アプリで npm install が ERESOLVE で止まる。
+    const generatedNext = (pkgJson.dependencies?.next ?? "").replace(/^[\^~]/, "");
+    const [major, minor, patch] = generatedNext.split(".").map(Number);
+    expect(Number.isInteger(major), `generated next version "${generatedNext}" is not a plain version`).toBe(true);
+    for (const name of Array.from(saasImports.names)) {
+      const copied = JSON.parse(
+        fs.readFileSync(path.join(outDir, "packages", name, "package.json"), "utf8")
+      ) as { peerDependencies?: Record<string, string> };
+      const range = copied.peerDependencies?.next;
+      if (!range) continue;
+      const ok = range.split("||").some((part) => {
+        const m = part.trim().match(/^\^(\d+)\.(\d+)\.(\d+)$/);
+        if (!m) throw new Error(`unexpected next peer range "${part}" in @saas/${name}`);
+        const [, a, b, c] = m.map(Number);
+        return major === a && (minor > b || (minor === b && patch >= c));
+      });
+      expect(ok, `@saas/${name} peer next "${range}" does not accept generated next ${generatedNext}`).toBe(true);
+    }
+  });
+
+  it("copied lib/env.ts uses only zod options that zod 3 and zod 4 both accept", () => {
+    // 生成アプリの zod は 3 のまま。zod 3 だけ（required_error など）や
+    // zod 4 だけ（error オプション）の書き方が混ざると、生成アプリの型検査が落ちる。
+    const envSource = fs.readFileSync(path.join(outDir, "lib", "env.ts"), "utf8");
+    expect(envSource).not.toMatch(/\b(required_error|invalid_type_error|errorMap)\s*:|\berror:\s*\(/);
+  });
+
   it("resolves cleanly under tsc --noEmit (proves the @saas/* imports are not dangling)", () => {
     // Reuse this repo's own node_modules (already `npm install`-ed with the
     // real @saas/* workspace symlinks) purely for TYPE RESOLUTION — this
