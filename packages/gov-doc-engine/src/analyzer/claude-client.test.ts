@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   analyzeDiff,
+  retryDelayMs,
+  DEFAULT_ANALYZE_RETRY,
   createAnthropicClaudeClient,
   totalTokensFromUsage,
   AiApiUnavailableError,
@@ -550,5 +552,98 @@ describe("analyzeDiff — 精算の書き込みの失敗をアラートに回す
     expect(reasons).toContain("usage_settle_error");
     expect(reasons).toContain("call_error");
     warn.mockRestore();
+  });
+});
+
+// 1周目の Codex レビューの P2 と P3
+describe("analyzeDiff — 再試行の設定と精算の記録の失敗", () => {
+  const withStatus = (status: number) => Object.assign(new Error(`status ${status}`), { status });
+
+  it.each([
+    [{ maxAttempts: Infinity }],
+    [{ maxAttempts: 0 }],
+    [{ maxAttempts: 1.5 }],
+    [{ maxAttempts: 11 }],
+    [{ maxDelayMs: NaN }],
+    [{ baseDelayMs: -1 }],
+    [{ maxDelayMs: Infinity }],
+  ])("不正な設定 %o は予約と送信の前に RangeError で止める", async (retry) => {
+    const create = vi.fn();
+    const deps = { ...makeDeps({ messages: { create } }), retry };
+    const reserve = vi.spyOn(deps.usageGuard, "reserve");
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBeInstanceOf(RangeError);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("usage_settle_error の記録先が投げても、上流のエラーをそのまま投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rejection = withStatus(400);
+    const deps = makeDeps({ messages: { create: vi.fn().mockRejectedValue(rejection) } });
+    vi.spyOn(deps.usageGuard, "release").mockRejectedValue(new Error("db down"));
+    const original = deps.alertSink.recordFailure.bind(deps.alertSink);
+    vi.spyOn(deps.alertSink, "recordFailure").mockImplementation(async (event) => {
+      if (event.reason === "usage_settle_error") throw new Error("alert sink down");
+      return original(event);
+    });
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(rejection);
+    expect(deps.alertSink.failures.map((f) => f.reason)).toContain("call_error");
+    warn.mockRestore();
+  });
+
+  it("成功したあとの確定の書き込みが失敗したら、usage_settle_error を記録して投げる", async () => {
+    const deps = makeDeps(
+      makeClient({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+        usage: { input_tokens: 1200, output_tokens: 300 },
+      }),
+    );
+    const dbErr = new Error("db down");
+    vi.spyOn(deps.usageGuard, "finalize").mockRejectedValue(dbErr);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(dbErr);
+    expect(deps.alertSink.failures.map((f) => f.reason)).toEqual(["usage_settle_error"]);
+  });
+
+  it("取り直しの予約が投げたら呼び直さず、上流のエラーを投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failure = withStatus(529);
+    const create = vi.fn().mockRejectedValueOnce(failure);
+    const deps = makeDeps({ messages: { create } });
+    const reserve = deps.usageGuard.reserve.bind(deps.usageGuard);
+    vi.spyOn(deps.usageGuard, "reserve")
+      .mockImplementationOnce(reserve)
+      .mockRejectedValueOnce(new Error("db down"));
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("日次の上限で取り直しの予約が断られたら呼び直さない", async () => {
+    const failure = withStatus(529);
+    const create = vi.fn().mockRejectedValueOnce(failure);
+    const deps = { ...makeDeps({ messages: { create } }), usageGuard: new InMemoryTenantUsageGuard(1_000_000, { dailyTokenLimit: 10_000 }) };
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(deps.usageGuard.getDailyUsed("tenant-1")).toBe(8000);
+  });
+});
+
+describe("retryDelayMs — 上流が指定する待ち", () => {
+  const err = (headers: Record<string, string>) => Object.assign(new Error("x"), { status: 429, headers: new Headers(headers) });
+
+  it("retry-after-ms が 0 のときは retry-after (秒) に従う", () => {
+    expect(retryDelayMs(err({ "retry-after-ms": "0", "retry-after": "2" }), 1, DEFAULT_ANALYZE_RETRY)).toBe(2000);
+  });
+
+  it("retry-after の HTTP の日時にも従う", () => {
+    const now = Date.parse("2026-12-12T00:00:00Z");
+    const at = new Date(now + 3000).toUTCString();
+    expect(retryDelayMs(err({ "retry-after": at }), 1, DEFAULT_ANALYZE_RETRY, now)).toBe(3000);
+  });
+
+  it("retry-after-ms が正ならそれに従う", () => {
+    expect(retryDelayMs(err({ "retry-after-ms": "750", "retry-after": "2" }), 1, DEFAULT_ANALYZE_RETRY)).toBe(750);
   });
 });

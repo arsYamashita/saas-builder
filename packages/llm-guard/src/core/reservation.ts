@@ -97,7 +97,12 @@ const settledReservations = new WeakSet<Reservation>();
 /**
  * 1つの予約の精算(finalize か release)を1回だけ通す。
  * 2回目以降は ReservationAlreadySettledError を投げ、台帳に触らない。
- * 書き込みが失敗したときは精算済みの印を外し、呼び出し側がもう一度呼べるようにする。
+ *
+ * 書き込みが失敗しても精算済みの印は外さない。DB が差分を反映したあとで応答だけが
+ * 失われると、呼び出し側には失敗に見える。そこで印を外して呼び直させると同じ差分を
+ * 二度当て、ほかの予約の使用量まで減らせてしまう。反映されたかが分からない失敗は
+ * 呼び直さず、呼び出し側が警告やアラートに回して台帳と突き合わせること。
+ * release の失敗は見込み額が残る側 (多めに数える側) になる。
  *
  * 判定は reserve() が返した Reservation のオブジェクトそのもので行う。
  * 予約を直列化して別のプロセスで復元した場合は見分けられない。それを防ぐには
@@ -108,12 +113,7 @@ export async function settleOnce(reservation: Reservation, write: () => Promise<
     throw new ReservationAlreadySettledError(reservation);
   }
   settledReservations.add(reservation);
-  try {
-    await write();
-  } catch (err) {
-    settledReservations.delete(reservation);
-    throw err;
-  }
+  await write();
 }
 
 /**

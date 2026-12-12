@@ -175,7 +175,8 @@ export function retryDelayMs(
 ): number | null {
   let fromHeader: number | undefined;
   const ms = headerOf(err, "retry-after-ms");
-  if (ms !== null && !Number.isNaN(parseFloat(ms))) fromHeader = parseFloat(ms);
+  // SDK と同じく、retry-after-ms が 0 のときは retry-after を見る。
+  if (ms !== null && parseFloat(ms) > 0) fromHeader = parseFloat(ms);
   const after = headerOf(err, "retry-after");
   if (fromHeader === undefined && after !== null) {
     const seconds = parseFloat(after);
@@ -191,6 +192,50 @@ export function retryDelayMs(
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** 再試行の回数の上限の上限。設定の誤りで上流へ送り続けないようにする。 */
+const MAX_ATTEMPTS_LIMIT = 10;
+/** setTimeout が受け付ける待ちの上限 (約24.8日)。 */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * 再試行の設定を確かめて既定値と合わせる。回数は 1 以上 MAX_ATTEMPTS_LIMIT 以下の整数、
+ * 待ちは有限の 0 以上 (setTimeout の上限まで)。外れていたら予約の前に RangeError を投げる。
+ * Infinity や NaN を通すと、429 が続いたときに予約が戻り続けて止まらなくなるため。
+ */
+export function resolveRetryOptions(options: AnalyzeDiffRetryOptions = {}): Required<AnalyzeDiffRetryOptions> {
+  const merged = { ...DEFAULT_ANALYZE_RETRY, ...options };
+  const { maxAttempts, baseDelayMs, maxDelayMs } = merged;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS_LIMIT) {
+    throw new RangeError(`retry.maxAttempts must be an integer from 1 to ${MAX_ATTEMPTS_LIMIT}`);
+  }
+  for (const [name, value] of [
+    ["baseDelayMs", baseDelayMs],
+    ["maxDelayMs", maxDelayMs],
+  ] as const) {
+    if (!Number.isFinite(value) || value < 0 || value > MAX_TIMER_MS) {
+      throw new RangeError(`retry.${name} must be a finite number from 0 to ${MAX_TIMER_MS}`);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 精算の書き込みの失敗を usage_settle_error として記録する。記録先が投げても、
+ * 呼び出し元が扱っている上流のエラーや結果を失わないよう、ここで受け止める。
+ */
+async function recordSettleError(deps: AnalyzeDiffDeps, detail: string, at: Date): Promise<void> {
+  try {
+    await recordAiFailure(
+      deps.alertSink,
+      deps.failureTracker,
+      { pipeline: PIPELINE_NAME, reason: "usage_settle_error", detail },
+      at,
+    );
+  } catch (alertErr) {
+    console.warn("[gov-doc-engine] failed to record usage_settle_error:", alertErr);
+  }
+}
 
 /**
  * 差分 → 構造化 JSON 抽出のメイン関数。KB教訓3件をすべてこの関数の実行パスに内蔵する:
@@ -217,6 +262,8 @@ export async function analyzeDiff(
   }
 
   const estimatedTokens = DEFAULT_ESTIMATED_TOKENS_PER_REQUEST;
+  // 設定の誤りは予約や送信の前に止める。
+  const retry = resolveRetryOptions(deps.retry);
   // reserve() は予約時の期間バケットキーを保持する Reservation を返す。
   // finalize/release にこのハンドルを渡すことで、UTC日/月境界を跨いだ補正が
   // 必ず予約時のバケットに当たる (Codex review 2026-07-06 P2 on PR #39)。
@@ -226,8 +273,7 @@ export async function analyzeDiff(
   }
 
   const model = deps.model ?? resolveClaudeModel();
-  const retry = { ...DEFAULT_ANALYZE_RETRY, ...deps.retry };
-  const maxAttempts = Math.max(1, Math.floor(retry.maxAttempts));
+  const maxAttempts = retry.maxAttempts;
   const sleep = deps.sleep ?? defaultSleep;
 
   // 1回の予約で上流へ送るのは1回だけ (PR #73)。失敗したらその1回の結果で精算し、
@@ -249,12 +295,7 @@ export async function analyzeDiff(
       const outcome = await settleOnFailure(deps.usageGuard, reservation, err);
       if (outcome === "release_failed" || outcome === "finalize_failed") {
         // 精算を台帳に書けなかった。黙っていると台帳のずれに気づけない (PR #73 の Codex P2)。
-        await recordAiFailure(
-          deps.alertSink,
-          deps.failureTracker,
-          { pipeline: PIPELINE_NAME, reason: "usage_settle_error", detail: outcome },
-          now(),
-        );
+        await recordSettleError(deps, outcome, now());
       }
 
       let next: Awaited<ReturnType<TenantUsageGuard["reserve"]>> = null;
@@ -264,7 +305,10 @@ export async function analyzeDiff(
           await sleep(wait);
           // 取り直しの予約が上限で断られたら、呼び直さずに上流のエラーを返す。
           // 予約の失敗 (DB の障害) も同じく呼び直しを止める。
-          next = await deps.usageGuard.reserve(request.tenantId, estimatedTokens).catch(() => null);
+          next = await deps.usageGuard.reserve(request.tenantId, estimatedTokens).catch((reserveErr) => {
+            console.warn("[gov-doc-engine] reserve failed before a retry; giving up:", reserveErr);
+            return null;
+          });
         }
       }
       if (next) {
@@ -289,7 +333,13 @@ export async function analyzeDiff(
   // 呼び出し自体は成功した（トークンは実際に消費された）ので、パース結果に関わらず先に確定させる。
   // cache_creation/cache_read も含めた総量で確定する (Codex P2: input+output のみだと過小計上)。
   const actualTokens = totalTokensFromUsage(response.usage);
-  await deps.usageGuard.finalize(reservation, actualTokens);
+  try {
+    await deps.usageGuard.finalize(reservation, actualTokens);
+  } catch (finalizeErr) {
+    // 成功した呼び出しの確定を台帳に書けなかった。今までどおり投げるが、先に記録する。
+    await recordSettleError(deps, "finalize_failed_after_success", now());
+    throw finalizeErr;
+  }
 
   if (response.stop_reason === "refusal") {
     await recordAiFailure(deps.alertSink, deps.failureTracker, { pipeline: PIPELINE_NAME, reason: "refusal" }, now());

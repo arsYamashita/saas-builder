@@ -68,7 +68,9 @@ if (!check.allowed) {
 // Settle each reservation once. A second finalize/release on the same
 // Reservation object throws ReservationAlreadySettledError and leaves the
 // ledger untouched (a second release used to subtract other reservations'
-// usage). The check is per object: a reservation serialized and restored in
+// usage). A settle whose write failed still counts as settled: the DB may
+// have applied it before the error came back, so do not call it again;
+// alert and reconcile instead. The check is per object: a reservation serialized and restored in
 // another process is not caught, which would need a reservation id in the DB.
 // To retry the LLM call, reserve again and settle each attempt on its own.
 // This guarantees the adjustment lands in the bucket the reservation was made

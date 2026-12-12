@@ -154,7 +154,7 @@ type FakeFirestore = ReturnType<typeof createFakeFirestore>;
 function usedFor(db: FakeFirestore): number {
   return (db.readDoc(`llm_usage_monthly/${usageDocId("tenant-a", "2026-07")}`)?.tokensUsed as number) ?? 0;
 }
-/** 次のトランザクションだけ失敗させる。 */
+/** 次のトランザクションだけ失敗させる (書き込む前に失敗する)。 */
 function failNextWrite(db: FakeFirestore): void {
   const original = db.runTransaction.bind(db);
   let failed = false;
@@ -181,13 +181,38 @@ describe("同じ予約の二重精算", () => {
     expect(usedFor(db)).toBe(5000);
   });
 
-  it("書き込みに失敗した精算は、もう一度呼べる", async () => {
+  // 反映されたかが分からない失敗のあとに呼び直させると、反映済みだった場合に
+  // 同じ差分を二度当ててしまう (1周目の Codex P1)。
+  it("書き込みに失敗した精算も、2回目は断る", async () => {
     const db = createFakeFirestore();
     const store = firestoreUsageStore(db, { dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
     const mine = await store.reserve("tenant-a", 5000);
     failNextWrite(db);
-    await expect(store.release(mine!)).rejects.toThrow();
-    await store.release(mine!);
-    expect(usedFor(db)).toBe(0);
+    await expect(store.release(mine!)).rejects.toThrow("db down");
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    // 返却は書けていないので、見込み額が残る (多めに数える側)
+    expect(usedFor(db)).toBe(5000);
+  });
+});
+
+describe("精算の応答が失われたとき", () => {
+  it("トランザクションが反映したあとに失敗が返っても、呼び直しで二重に引かない", async () => {
+    const db = createFakeFirestore();
+    const store = firestoreUsageStore(db, { dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    await store.reserve("tenant-a", 5000);
+    const mine = await store.reserve("tenant-a", 5000);
+    const original = db.runTransaction.bind(db);
+    let lost = false;
+    db.runTransaction = (async (fn: never) => {
+      const result = await original(fn);
+      if (!lost) {
+        lost = true;
+        throw new Error("deadline exceeded after commit");
+      }
+      return result;
+    }) as typeof db.runTransaction;
+    await expect(store.release(mine!)).rejects.toThrow("deadline exceeded");
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(usedFor(db)).toBe(5000);
   });
 });

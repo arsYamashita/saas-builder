@@ -59,6 +59,7 @@ export {
   AiRefusalError,
   DEFAULT_ANALYZE_RETRY,
   isRetryableCallError,
+  resolveRetryOptions,
   retryDelayMs,
   type AnalyzeDiffDeps,
   type AnalyzeDiffRetryOptions,

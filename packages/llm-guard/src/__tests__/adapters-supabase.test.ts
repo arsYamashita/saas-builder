@@ -158,7 +158,7 @@ type FakeSupabase = ReturnType<typeof createFakeSupabase>;
 function usedFor(db: FakeSupabase): number {
   return db.readBucket("monthly", "tenant-a:anthropic:2026-07-01");
 }
-/** 次の adjust_llm_usage だけ DB の失敗を返す。 */
+/** 次の adjust_llm_usage だけ DB の失敗を返す (書き込む前に失敗する)。 */
 function failNextWrite(db: FakeSupabase): void {
   const original = db.rpc.bind(db);
   let failed = false;
@@ -185,13 +185,38 @@ describe("同じ予約の二重精算", () => {
     expect(usedFor(db)).toBe(5000);
   });
 
-  it("書き込みに失敗した精算は、もう一度呼べる", async () => {
+  // 反映されたかが分からない失敗のあとに呼び直させると、反映済みだった場合に
+  // 同じ差分を二度当ててしまう (1周目の Codex P1)。
+  it("書き込みに失敗した精算も、2回目は断る", async () => {
     const db = createFakeSupabase();
     const store = supabaseUsageStore(db, { provider: "anthropic", dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
     const mine = await store.reserve("tenant-a", 5000);
     failNextWrite(db);
-    await expect(store.release(mine!)).rejects.toThrow();
-    await store.release(mine!);
-    expect(usedFor(db)).toBe(0);
+    await expect(store.release(mine!)).rejects.toThrow("db down");
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    // 返却は書けていないので、見込み額が残る (多めに数える側)
+    expect(usedFor(db)).toBe(5000);
+  });
+});
+
+describe("精算の応答が失われたとき", () => {
+  it("DB が反映したあとに失敗が返っても、呼び直しで二重に引かない", async () => {
+    const db = createFakeSupabase();
+    const store = supabaseUsageStore(db, { provider: "anthropic", dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    await store.reserve("tenant-a", 5000);
+    const mine = await store.reserve("tenant-a", 5000);
+    const original = db.rpc.bind(db);
+    let lost = false;
+    db.rpc = (async (fn: string, params: Record<string, unknown>) => {
+      const result = await original(fn, params);
+      if (fn === "adjust_llm_usage" && !lost) {
+        lost = true;
+        return { data: null, error: { message: "connection reset after commit" } };
+      }
+      return result;
+    }) as typeof db.rpc;
+    await expect(store.release(mine!)).rejects.toThrow("connection reset");
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(usedFor(db)).toBe(5000);
   });
 });
