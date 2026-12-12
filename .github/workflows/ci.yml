@@ -167,13 +167,18 @@ jobs:
     # 以上に上げたら ubuntu-latest に戻してよい。
     runs-on: ubuntu-24.04
     needs: [typecheck, unit-tests]
+    # Supabase 本番プロジェクトは 2026-09-28 に退役済み（docs/ops/supabase_retired_2026-09-28.md）。
+    # スモーク試験は実 Supabase に触れない構成にする。URL とキーはこの場で決めたダミーで、
+    # 127.0.0.1:54321 は何も待ち受けていないため通信は即座に拒否される。
+    # TEST_USER_EMAIL / TEST_USER_PASSWORD は意図的に渡さない。渡さないと auth.setup.ts が
+    # ログインを飛ばし、*.auth.spec.ts は beforeEach の確認で自動的にスキップされる。
+    # ログイン済みの試験を回す場合は、新しい Supabase プロジェクトを用意して
+    # secrets の値を差し替え、この env を secrets 参照に戻す。
     env:
-      NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-      NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-dummy-anon-key
+      SUPABASE_SERVICE_ROLE_KEY: ci-dummy-service-role-key
       NEXT_PUBLIC_APP_URL: http://localhost:3000
-      TEST_USER_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
-      TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
