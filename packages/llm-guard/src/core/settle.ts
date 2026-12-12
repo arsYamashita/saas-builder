@@ -28,8 +28,9 @@ export function isProviderStatusRejection(err: unknown): boolean {
  * settleOnFailure の結果。
  * - released / finalized_estimate: 精算を台帳に書けた。
  * - release_failed / finalize_failed: 精算の書き込みが失敗した(DB の障害、同じ予約の
- *   二重精算など)。台帳は予約したときのままで、呼び出し側は警告やアラートに回すこと
- *   (PR #73 の Codex P2)。release_failed のときは見込み額が台帳に残り、多めに数える側になる。
+ *   二重精算など)。DB が反映したあとで応答だけが失われた場合もあり、呼び出し側では
+ *   反映されたかを決められない。精算し直さず、警告やアラートに回して台帳と突き合わせる
+ *   こと (PR #73 の Codex P2)。
  */
 export type SettleOutcome = "released" | "finalized_estimate" | "release_failed" | "finalize_failed";
 

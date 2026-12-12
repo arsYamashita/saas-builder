@@ -106,24 +106,29 @@ export function createClaudeClientFromEnv(
 /**
  * analyzeDiff の再試行の設定。SDK の自動再試行を切ったので (PR #73)、一時的な 429 や
  * 529 で失敗しないよう analyzeDiff が呼び直す。既定は SDK の既定 (再試行2回) と同じ
- * 3回の試行、待ちは 0.5 秒から倍にして 8 秒で頭打ち。
+ * 3回の試行、待ちは 0.5 秒から倍にして 8 秒で頭打ち。上流が retry-after で待ちを
+ * 指定したときは 60 秒まで従う。
  */
 export interface AnalyzeDiffRetryOptions {
   /** 上流へ送る回数の上限 (最初の1回を含む)。1 で再試行しない。既定 3。 */
   maxAttempts?: number;
   /** 1回目の再試行の前の待ち (ミリ秒)。以後は倍にする。既定 500。 */
   baseDelayMs?: number;
-  /**
-   * 待ちの上限 (ミリ秒)。既定 8000。retry-after がこれを超えるときは呼び直さない
-   * (上流が長く待てと言っているのに早く送り直しても、また断られるだけになる)。
-   */
+  /** 倍にしていく待ちの上限 (ミリ秒)。既定 8000。 */
   maxDelayMs?: number;
+  /**
+   * 上流が retry-after で指定した待ちに従う上限 (ミリ秒)。既定 60000。これを超える
+   * 指定のときは呼び直さない (早く送り直しても、また断られるだけになる)。
+   * 以前の SDK の自動再試行は上限なしで従っていた。
+   */
+  maxRetryAfterMs?: number;
 }
 
 export const DEFAULT_ANALYZE_RETRY: Required<AnalyzeDiffRetryOptions> = {
   maxAttempts: 3,
   baseDelayMs: 500,
   maxDelayMs: 8000,
+  maxRetryAfterMs: 60_000,
 };
 
 export interface AnalyzeDiffDeps {
@@ -164,7 +169,7 @@ export function isRetryableCallError(err: unknown): boolean {
 
 /**
  * 次の試行までの待ち (ミリ秒)。retry-after-ms、retry-after (秒か日時) があれば従い、
- * それが maxDelayMs を超えるなら null (呼び直さない)。無ければ baseDelayMs から倍にして
+ * それが maxRetryAfterMs を超えるなら null (呼び直さない)。無ければ baseDelayMs から倍にして
  * maxDelayMs で頭打ちにし、最大 25% を引いて揺らす。
  */
 export function retryDelayMs(
@@ -184,7 +189,7 @@ export function retryDelayMs(
     if (Number.isNaN(fromHeader)) fromHeader = undefined;
   }
   if (fromHeader !== undefined) {
-    if (fromHeader > options.maxDelayMs) return null;
+    if (fromHeader > options.maxRetryAfterMs) return null;
     return Math.max(0, fromHeader);
   }
   const backoff = Math.min(options.baseDelayMs * 2 ** (retryNumber - 1), options.maxDelayMs);
@@ -205,13 +210,14 @@ const MAX_TIMER_MS = 2_147_483_647;
  */
 export function resolveRetryOptions(options: AnalyzeDiffRetryOptions = {}): Required<AnalyzeDiffRetryOptions> {
   const merged = { ...DEFAULT_ANALYZE_RETRY, ...options };
-  const { maxAttempts, baseDelayMs, maxDelayMs } = merged;
+  const { maxAttempts, baseDelayMs, maxDelayMs, maxRetryAfterMs } = merged;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS_LIMIT) {
     throw new RangeError(`retry.maxAttempts must be an integer from 1 to ${MAX_ATTEMPTS_LIMIT}`);
   }
   for (const [name, value] of [
     ["baseDelayMs", baseDelayMs],
     ["maxDelayMs", maxDelayMs],
+    ["maxRetryAfterMs", maxRetryAfterMs],
   ] as const) {
     if (!Number.isFinite(value) || value < 0 || value > MAX_TIMER_MS) {
       throw new RangeError(`retry.${name} must be a finite number from 0 to ${MAX_TIMER_MS}`);
@@ -316,16 +322,21 @@ export async function analyzeDiff(
         continue;
       }
 
-      await recordAiFailure(
-        deps.alertSink,
-        deps.failureTracker,
-        {
-          pipeline: PIPELINE_NAME,
-          reason: "call_error",
-          detail: `${err instanceof Error ? err.message : String(err)} (attempts: ${attempt})`,
-        },
-        now(),
-      );
+      try {
+        await recordAiFailure(
+          deps.alertSink,
+          deps.failureTracker,
+          {
+            pipeline: PIPELINE_NAME,
+            reason: "call_error",
+            detail: `${err instanceof Error ? err.message : String(err)} (attempts: ${attempt})`,
+          },
+          now(),
+        );
+      } catch (alertErr) {
+        // 記録先が落ちていても、上流のエラーを呼び出し側へ届ける。
+        console.warn("[gov-doc-engine] failed to record call_error:", alertErr);
+      }
       throw err;
     }
   }

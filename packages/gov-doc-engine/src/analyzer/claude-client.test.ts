@@ -567,6 +567,7 @@ describe("analyzeDiff — 再試行の設定と精算の記録の失敗", () => 
     [{ maxDelayMs: NaN }],
     [{ baseDelayMs: -1 }],
     [{ maxDelayMs: Infinity }],
+    [{ maxRetryAfterMs: -5 }],
   ])("不正な設定 %o は予約と送信の前に RangeError で止める", async (retry) => {
     const create = vi.fn();
     const deps = { ...makeDeps({ messages: { create } }), retry };
@@ -645,5 +646,33 @@ describe("retryDelayMs — 上流が指定する待ち", () => {
 
   it("retry-after-ms が正ならそれに従う", () => {
     expect(retryDelayMs(err({ "retry-after-ms": "750", "retry-after": "2" }), 1, DEFAULT_ANALYZE_RETRY)).toBe(750);
+  });
+});
+
+// 2周目の Codex レビューの P2
+describe("analyzeDiff — 2周目の指摘", () => {
+  it("call_error の記録先も投げるとき、上流のエラーをそのまま投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failure = Object.assign(new Error("overloaded"), { status: 529 });
+    const deps = { ...makeDeps({ messages: { create: vi.fn().mockRejectedValue(failure) } }), retry: { maxAttempts: 1 } };
+    vi.spyOn(deps.alertSink, "recordFailure").mockRejectedValue(new Error("alert sink down"));
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    warn.mockRestore();
+  });
+
+  it("retry-after が 8 秒を少し超えても 60 秒までは待って呼び直す", async () => {
+    const limited = Object.assign(new Error("rate limited"), { status: 429, headers: new Headers({ "retry-after": "10" }) });
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(limited)
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+        usage: { input_tokens: 1200, output_tokens: 300 },
+      });
+    const deps = makeDeps({ messages: { create } });
+    await analyzeDiff(makeRequest(), deps);
+    expect(deps.sleep).toHaveBeenCalledWith(10_000);
+    expect(create).toHaveBeenCalledTimes(2);
   });
 });
