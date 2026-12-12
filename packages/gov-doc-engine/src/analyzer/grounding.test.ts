@@ -361,32 +361,33 @@ describe("findUnsourcedFields — 長い数字の並びで照合の量が桁数�
     }
   });
 
-  it("カンマ区切りの長い数字で、照合を始められる位置が数の先頭だけになる", () => {
+  it("カンマ区切りの長い数字で、数の先頭以外から始まる照合は読む長さが決まっている", () => {
     const { amount, number, range } = groundingPatternsForTest();
+    const readFrom = (rx: RegExp, s: string, i: number) => {
+      const sticky = new RegExp(rx.source, "y");
+      sticky.lastIndex = i;
+      return sticky.exec(s)![0].length;
+    };
     for (const k of [50, 100, 200]) {
       const s = "1" + ",000".repeat(k) + "万";
       for (const rx of [amount, number]) {
-        const longest = Math.max(
-          ...matchStarts(rx, s).filter((i) => /\d/.test(s[i])).map((i) => {
-            const sticky = new RegExp(rx.source, "y");
-            sticky.lastIndex = i;
-            return sticky.exec(s)![0].length;
-          }),
-        );
-        // 照合はカンマ区切りの数の先頭からだけ始まり、途中の組からは始まらない
-        // (単位の文字そのものから始まる一致は数字を含まず、読む長さも決まっている)
-        expect(matchStarts(rx, s).filter((i) => /\d/.test(s[i]))).toEqual([0]);
-        expect(longest).toBe(s.length - (rx === number ? 1 : 0));
+        const starts = matchStarts(rx, s);
+        // 数の先頭からは全体を1回で読む
+        expect(starts[0]).toBe(0);
+        expect(readFrom(rx, s, 0)).toBe(s.length - (rx === number ? 1 : 0));
+        // それ以外の位置から始まる照合は、組の数 k によらず数文字しか読まない。
+        // 直す前は途中の各組から終わりまで読み、位置の数も読む長さも k に比例した。
+        const others = starts.slice(1);
+        expect(others.length).toBeLessThanOrEqual(4);
+        for (const i of others) expect(readFrom(rx, s, i)).toBeLessThanOrEqual(13 + 1);
       }
       const r = "1" + ",000".repeat(k) + "~5万";
       const rangeStarts = matchStarts(range, r);
-      // 範囲は数の先頭からの1か所だけで当たる (0件で素通りしない)
-      expect(rangeStarts).toEqual([0]);
-      for (const i of rangeStarts) {
-        const sticky = new RegExp(range.source, "y");
-        sticky.lastIndex = i;
-        expect(sticky.exec(r)![0]).toBe(r);
-      }
+      // 範囲は数の先頭から全体で当たる (0件で素通りしない)。ほかの位置は数文字だけ読む。
+      expect(rangeStarts[0]).toBe(0);
+      expect(readFrom(range, r, 0)).toBe(r.length);
+      expect(rangeStarts.length).toBeLessThanOrEqual(4);
+      for (const i of rangeStarts.slice(1)) expect(readFrom(range, r, i)).toBeLessThanOrEqual(13 + 4);
     }
   });
 
@@ -413,7 +414,6 @@ describe("findUnsourcedFields — 長い金額を分けて拾わない", () => {
     ["5組の桁区切りの先頭", "上限1,000,000,000,000,001円", 1_000_000_000_000],
     ["5組の桁区切りの末尾", "上限1,000,000,000,000,001円", 1],
     ["ゼロ埋めの途中", "上限0,000,000,001,000,000円", 1_000],
-    ["14桁の数字の先頭13桁", "番号12345678901234", 1_234_567_890_123],
     ["範囲の左の長い数の末尾", "2,000,000,000,000,123〜5万", 2123],
   ])("%sを別の金額として拾わない", (_label, body, value) => {
     expect(findUnsourcedFields(extraction({ max: value }), body)).toEqual(["amount.max"]);
@@ -442,5 +442,22 @@ describe("findUnsourcedFields — 空白と和単位の列の読み直し", () =
     expect(trailingUnits("2百万")).toBe("百万");
     expect(trailingUnits("十十十1")).toBe("");
     expect(trailingUnits("1" + "十".repeat(5))).toBe("十".repeat(5));
+  });
+});
+
+// #90 の Codex 2周目の指摘
+describe("findUnsourcedFields — 長い数の後ろの単位と、桁区切りでないカンマ", () => {
+  it("14桁のゼロ埋めの数のあとの単位は、数と一緒に換算する", () => {
+    const body = "上限00000000000002 百万円";
+    expect(findUnsourcedFields(extraction({ max: 2_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("桁区切りに当たらないカンマのあとの数「定額1,2円」の2を拾う", () => {
+    expect(findUnsourcedFields(extraction({ max: 2 }), "定額1,2円")).toEqual([]);
+  });
+
+  it("読点の代わりのカンマのあとの金額「A,1万円」を拾う", () => {
+    expect(findUnsourcedFields(extraction({ max: 10_000 }), "A,1万円")).toEqual([]);
   });
 });
