@@ -10,11 +10,12 @@ import type { SubsidyExtraction } from "./schema";
  * とそのテスト (PR #33 scripts/m2_workers/revision_suggester.py) を TS に移植し、
  * Codex レビュー (指示書188 P1/P2) の指摘を反映した。
  *   - HTML→表示テキスト: タグを除き属性値を捨て、インラインタグで割れた本文は
- *     つなぎ直す。ブロック要素の境界には空白を入れて別々の数値を混ぜない。
+ *     つなぎ直す。ブロック要素の境界には改行を入れて別々の数値を混ぜない。
  *   - 全角→半角: String.prototype.normalize("NFKC")
  *   - 和数字の円換算: "億" "千万" "百万" "万" "千" などの複合単位を円へ展開
  *     ("1億円" -> 100000000 / "1千万円" -> 10000000 / "1.2万円" -> 12000)。
  *     数字と単位のあいだの空白は許すが、空白をまたいで別々の数字は結合しない。
+ *     改行・タブ (表のセルやブロックの境界) は金額の中に含めない。
  *   - カンマ除去: "1,000,000" -> 1000000
  *   - 除外: 暦の日付と条・項・号・章・節・款の番号だけを数値抽出の前に消す
  *   - 範囲: 末尾だけに単位を書く "5〜450万円" は、下限にも共有単位 (末尾の
@@ -30,9 +31,14 @@ import type { SubsidyExtraction } from "./schema";
 // 桁数を 13 に制限した数値 (ReDoS 回避。最大 ~10 兆で通貨として十分)。
 const NUM = String.raw`\d{1,13}(?:,\d{3})*(?:\.\d{1,10})?`;
 const UNIT_CLASS = String.raw`[億万萬千百十]`;
-// 1つの金額表現: 先頭の数字(任意) + (空白?単位 空白? 数字?)の1回以上。
+// 金額の中で許す空白は半角の空白だけ (全角の空白は NFKC で半角になる)。
+// 改行とタブは表のセル・行・ブロックの境界なので、金額の続きとして読まない。
+const SP = "[ ]";
+// 1つの金額表現: 先頭の数字(任意) + (空白?単位 数字?)の1回以上。
+// 単位のあとの空白をまたいで数字を続けるのは、その数字にさらに単位が付くとき
+// ("1億 2000万") だけ。"100万 200件" の 200 は別の数値として扱う (#75 の Codex P2)。
 // 繰り返しの境界に必ず単位が入るので、数字列が複数 NUM に分割されない (線形)。
-const AMOUNT = String.raw`(?:${NUM})?(?:\s*${UNIT_CLASS}\s*(?:${NUM})?)+`;
+const AMOUNT = String.raw`(?:${NUM})?(?:${SP}*${UNIT_CLASS}(?:${NUM}|${SP}+${NUM}(?=${SP}*${UNIT_CLASS}))?)+`;
 
 const NUM_RE = new RegExp(NUM, "g");
 const COMPOUND_RE = new RegExp(AMOUNT, "g");
@@ -59,7 +65,7 @@ const EXCLUDE_RES: RegExp[] = [
 ];
 
 // インライン要素 (本文を割っているだけ) は境界に空白を入れずつなぎ直す。
-// それ以外 (ブロック要素・表のセル等) は境界に空白を入れ、別々の数値を混ぜない。
+// それ以外 (ブロック要素・表のセル等) は境界に改行を入れ、別々の数値を混ぜない。
 const INLINE_TAGS = new Set([
   "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "em", "font",
   "i", "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong",
@@ -73,16 +79,16 @@ function walkText(node: Node, out: string[]): void {
     } else if (child.nodeType === NodeType.ELEMENT_NODE) {
       const tag = (child as HTMLElement).rawTagName?.toLowerCase() ?? "";
       const inline = INLINE_TAGS.has(tag);
-      if (!inline) out.push(" ");
+      if (!inline) out.push("\n");
       walkText(child, out);
-      if (!inline) out.push(" ");
+      if (!inline) out.push("\n");
     }
   }
 }
 
 /**
  * HTML を表示テキストへ変換する。属性値は捨て、インラインタグは本文をつなぎ、
- * ブロック境界は空白にする。タグが無い素のテキストはそのまま返る。
+ * ブロック境界は改行にする。タグが無い素のテキストはそのまま返る。
  */
 function htmlToText(html: string): string {
   if (!html) return "";
