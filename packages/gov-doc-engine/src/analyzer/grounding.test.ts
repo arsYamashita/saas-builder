@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findUnsourcedFields, GROUNDING_PATTERNS_FOR_TEST } from "./grounding";
+import { findUnsourcedFields, groundingPatternsForTest } from "./grounding";
 import type { SubsidyExtraction } from "./schema";
 
 function extraction(overrides: {
@@ -339,7 +339,7 @@ describe("findUnsourcedFields — 長い数字の並びで照合の量が桁数�
 
   /** 除外の式のうち、本文 s のどこかに当たる物だけ。 */
   function exclusionsHitting(s: string): RegExp[] {
-    return GROUNDING_PATTERNS_FOR_TEST.exclusions.filter((rx) => matchStarts(rx, s).length > 0);
+    return groundingPatternsForTest().exclusions.filter((rx) => matchStarts(rx, s).length > 0);
   }
 
   it.each([
@@ -361,26 +361,31 @@ describe("findUnsourcedFields — 長い数字の並びで照合の量が桁数�
     }
   });
 
-  it("カンマ区切りの長い数字で、1回の照合が読む長さに上限がある", () => {
-    const { amount, number, range } = GROUNDING_PATTERNS_FOR_TEST;
+  it("カンマ区切りの長い数字で、照合を始められる位置が数の先頭だけになる", () => {
+    const { amount, number, range } = groundingPatternsForTest();
     for (const k of [50, 100, 200]) {
       const s = "1" + ",000".repeat(k) + "万";
       for (const rx of [amount, number]) {
         const longest = Math.max(
-          ...matchStarts(rx, s).map((i) => {
+          ...matchStarts(rx, s).filter((i) => /\d/.test(s[i])).map((i) => {
             const sticky = new RegExp(rx.source, "y");
             sticky.lastIndex = i;
             return sticky.exec(s)![0].length;
           }),
         );
-        // 1つの金額が持てるカンマの組は4つまで (最大 1,000,000,000,000 の桁)
-        expect(longest).toBeLessThanOrEqual(13 + 4 * 4 + 1);
+        // 照合はカンマ区切りの数の先頭からだけ始まり、途中の組からは始まらない
+        // (単位の文字そのものから始まる一致は数字を含まず、読む長さも決まっている)
+        expect(matchStarts(rx, s).filter((i) => /\d/.test(s[i]))).toEqual([0]);
+        expect(longest).toBe(s.length - (rx === number ? 1 : 0));
       }
       const r = "1" + ",000".repeat(k) + "~5万";
-      for (const i of matchStarts(range, r)) {
+      const rangeStarts = matchStarts(range, r);
+      // 範囲は数の先頭からの1か所だけで当たる (0件で素通りしない)
+      expect(rangeStarts).toEqual([0]);
+      for (const i of rangeStarts) {
         const sticky = new RegExp(range.source, "y");
         sticky.lastIndex = i;
-        expect(sticky.exec(r)![0].length).toBeLessThanOrEqual(13 + 4 * 4 + 4);
+        expect(sticky.exec(r)![0]).toBe(r);
       }
     }
   });
@@ -392,5 +397,50 @@ describe("findUnsourcedFields — 長い数字の並びで照合の量が桁数�
   ])("%s: 除外のあとも金額の照合は変わらない", (_label, body) => {
     expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
     expect(findUnsourcedFields(extraction({ max: 2_000_000 }), body)).toEqual(["amount.max"]);
+  });
+});
+
+// #90 の Codex 1周目の指摘
+describe("findUnsourcedFields — 長い金額を分けて拾わない", () => {
+  it.each([
+    ["5組の桁区切り", "上限1,000,000,000,000,001円", 1_000_000_000_000_001],
+    ["ゼロ埋めの桁区切り", "上限0,000,000,001,000,000円", 1_000_000],
+  ])("%sの金額を1つの数として照合する", (_label, body, value) => {
+    expect(findUnsourcedFields(extraction({ max: value }), body)).toEqual([]);
+  });
+
+  it.each([
+    ["5組の桁区切りの先頭", "上限1,000,000,000,000,001円", 1_000_000_000_000],
+    ["5組の桁区切りの末尾", "上限1,000,000,000,000,001円", 1],
+    ["ゼロ埋めの途中", "上限0,000,000,001,000,000円", 1_000],
+    ["14桁の数字の先頭13桁", "番号12345678901234", 1_234_567_890_123],
+    ["範囲の左の長い数の末尾", "2,000,000,000,000,123〜5万", 2123],
+  ])("%sを別の金額として拾わない", (_label, body, value) => {
+    expect(findUnsourcedFields(extraction({ max: value }), body)).toEqual(["amount.max"]);
+  });
+});
+
+describe("findUnsourcedFields — 空白と和単位の列の読み直し", () => {
+  it("除外の式に、省略できる語をはさんだ2つの空白 (\\s*X?\\s*) が無い", () => {
+    // 同じ空白の列の分け方を試し直し、長い空白で照合の時間が2乗になる形
+    for (const rx of groundingPatternsForTest().exclusions) {
+      expect(rx.source, rx.source).not.toMatch(/\\s\*[^\\()|]{1,2}\?\\s\*/);
+    }
+  });
+
+  it.each([
+    ["別表", "別表 第3"],
+    ["別表の空白なし", "別表3"],
+    ["附則", "附則第12"],
+  ])("%s の番号は今までどおり消す", (_label, prefix) => {
+    expect(findUnsourcedFields(extraction({ max: 12 }), prefix.replace(/\d+/, "12"))).toEqual(["amount.max"]);
+  });
+
+  it("末尾の単位の列は末尾から1回だけ読む", () => {
+    const { trailingUnits } = groundingPatternsForTest();
+    expect(trailingUnits("450万")).toBe("万");
+    expect(trailingUnits("2百万")).toBe("百万");
+    expect(trailingUnits("十十十1")).toBe("");
+    expect(trailingUnits("1" + "十".repeat(5))).toBe("十".repeat(5));
   });
 });

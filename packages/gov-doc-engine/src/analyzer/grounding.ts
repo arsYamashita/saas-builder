@@ -26,15 +26,17 @@ import type { SubsidyExtraction } from "./schema";
  * ReDoS 対策: 可変長の数字パターンを繰り返しの内側で入れ子にしない。数字の桁数は
  * 上限 13 桁 (通貨として十分) に固定し、金額表現の繰り返し境界には必ず単位を置く。
  * これにより純粋な数字列が複数トークンへ指数分割されない。
- * 長さの決まらない数字 (\d+) で始まる除外の式は数字の並びの先頭からだけ照合し、
- * カンマの組の数にも上限を置く。長い数字の並びで照合の時間が長さの2乗に増えるのを防ぐ。
+ * 長さの決まらない数字 (\d+) で始まる除外の式と数字の式は、数字の並びの先頭からだけ
+ * 照合する。長い数字の並びで照合の時間が長さの2乗に増えるのを防ぐ。
  */
 
 // 桁数を 13 に制限した数値 (ReDoS 回避。最大 ~10 兆で通貨として十分)。
-// カンマの組も 4 つまで (1,000,000,000,000 の桁) にする。上限が無いと、長い
-// カンマ区切りの数字で組の先頭ごとに照合を始め、そのたびに終わりまで読むので、
-// 照合の時間が長さの2乗に増える。
-const NUM = String.raw`\d{1,13}(?:,\d{3}){0,4}(?:\.\d{1,10})?`;
+// 数字の並びとカンマ区切りの数の途中からは照合を始めない ((?<!\d)(?<!\d,))。
+// 途中の各位置から始めると、長いカンマ区切りの数字で組の先頭ごとに終わりまで
+// 読むので、照合の時間が長さの2乗に増える。13 桁を超える並びは (?!\d) で丸ごと
+// 読み飛ばし、先頭や途中を別の金額として拾わない (カンマの組の数に上限を置くと、
+// 長い金額を分けて拾い、本文に無い金額を根拠ありにしてしまう。#90 の Codex P1)。
+const NUM = String.raw`(?<!\d)(?<!\d,)\d{1,13}(?!\d)(?:,\d{3})*(?!\d)(?:\.\d{1,10})?`;
 const UNIT_CLASS = String.raw`[億万萬千百十]`;
 // 金額の中で許す空白は半角の空白だけ (全角の空白は NFKC で半角になる)。
 // 改行とタブは表のセル・行・ブロックの境界なので、金額の続きとして読まない。
@@ -74,7 +76,7 @@ const EXCLUDE_RES: RegExp[] = [
   new RegExp(String.raw`\d{1,2}\s*月` + DUR, "g"),
   new RegExp(String.raw`(?=[第\d])(?:第\s*)?(?<!\d)\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
   new RegExp(String.raw`第\s*\d+\s*表`, "g"),
-  new RegExp(String.raw`(?:別表|附則)\s*第?\s*\d+`, "g"),
+  new RegExp(String.raw`(?:別表|附則)\s*(?:第\s*)?\d+`, "g"),
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),
   new RegExp(String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`, "g"),
 ];
@@ -166,6 +168,16 @@ function shouldConvert(s: string): boolean {
 }
 
 /**
+ * 末尾に続く和単位の列を返す。末尾から1回だけ読む (正規表現の [単位]+$ は単位の
+ * 各位置から終わりまで読み直すので、長い単位の列で長さの2乗の時間になる)。
+ */
+function trailingUnits(s: string): string {
+  let i = s.length;
+  while (i > 0 && "億万萬千百十".includes(s[i - 1])) i--;
+  return s.slice(i);
+}
+
+/**
  * 「5〜450万円」型の範囲で、下限 (数字のみ) に上限末尾の単位列全体を当てて展開する。
  * "5〜450万" -> "50000〜4500000"、"1〜2百万" -> "1000000〜2000000"。
  * 下限が自前の単位を持つ場合 ("5万〜450万") はこの正規表現に当たらない。
@@ -173,9 +185,9 @@ function shouldConvert(s: string): boolean {
 function expandRanges(text: string): string {
   return text.replace(RANGE_RE, (m, a: string, sep: string, b: string) => {
     // 上限 b の末尾にある連続した単位列 (百万 / 千万 / 万 / 億 等) を共有単位とする。
-    const unitSuffix = b.match(/[億万萬千百十]+$/);
+    const unitSuffix = trailingUnits(b);
     if (!unitSuffix) return m;
-    const low = plain(kanjiToNumber(a + unitSuffix[0]));
+    const low = plain(kanjiToNumber(a + unitSuffix));
     const high = shouldConvert(b) ? plain(kanjiToNumber(b)) : b;
     return `${low}${sep}${high}`;
   });
@@ -277,11 +289,22 @@ export function findUnsourcedFields(extraction: SubsidyExtraction, currentText: 
 }
 
 /**
- * 試験用。照合の式そのものを外から確かめるために出す (本番のコードからは使わない)。
+ * 試験用。照合の式の複製を返す (本番のコードからは使わない)。本番の式そのものを
+ * 渡すと、試験の exec や test が lastIndex を動かし、本番の照合に影響しうるため。
  */
-export const GROUNDING_PATTERNS_FOR_TEST = {
-  amount: COMPOUND_RE,
-  range: RANGE_RE,
-  number: NUM_RE,
-  exclusions: EXCLUDE_RES,
-} as const;
+export function groundingPatternsForTest(): {
+  amount: RegExp;
+  range: RegExp;
+  number: RegExp;
+  exclusions: RegExp[];
+  trailingUnits: (s: string) => string;
+} {
+  const copy = (rx: RegExp) => new RegExp(rx.source, rx.flags);
+  return {
+    amount: copy(COMPOUND_RE),
+    range: copy(RANGE_RE),
+    number: copy(NUM_RE),
+    exclusions: EXCLUDE_RES.map(copy),
+    trailingUnits,
+  };
+}
