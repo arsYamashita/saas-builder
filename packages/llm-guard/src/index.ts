@@ -14,6 +14,8 @@ export {
   applyReservation,
   reservationAdjustment,
   InMemoryTenantUsageGuard,
+  ReservationAlreadySettledError,
+  settleOnce,
   yyyyMM,
   yyyyMMdd,
   type Reservation,
@@ -25,6 +27,7 @@ export {
 export {
   isProviderStatusRejection,
   settleOnFailure,
+  type SettleOutcome,
 } from "./core/settle";
 
 export {

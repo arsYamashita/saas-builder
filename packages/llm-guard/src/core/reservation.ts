@@ -77,6 +77,46 @@ export interface Reservation {
 }
 
 /**
+ * 同じ予約を二度精算しようとしたときに投げる。
+ *
+ * release と finalize は予約時のバケットへ差分を当てるだけで、どの予約の
+ * 差分かを台帳に残さない。同じ予約を二度 release すると、ほかの予約の
+ * 使用量まで減らせる(PR #73 の Codex P2)。精算は1つの予約につき1回だけにする。
+ */
+export class ReservationAlreadySettledError extends Error {
+  constructor(reservation: Reservation) {
+    super(
+      `[llm-guard] reservation for tenant ${reservation.tenantId} (${reservation.dailyKey}) was already settled`,
+    );
+    this.name = "ReservationAlreadySettledError";
+  }
+}
+
+const settledReservations = new WeakSet<Reservation>();
+
+/**
+ * 1つの予約の精算(finalize か release)を1回だけ通す。
+ * 2回目以降は ReservationAlreadySettledError を投げ、台帳に触らない。
+ *
+ * 書き込みが失敗しても精算済みの印は外さない。DB が差分を反映したあとで応答だけが
+ * 失われると、呼び出し側には失敗に見える。そこで印を外して呼び直させると同じ差分を
+ * 二度当て、ほかの予約の使用量まで減らせてしまう。反映されたかが分からない失敗は
+ * 呼び直さず、呼び出し側が警告やアラートに回して台帳と突き合わせること。
+ * release の失敗は見込み額が残る側 (多めに数える側) になる。
+ *
+ * 判定は reserve() が返した Reservation のオブジェクトそのもので行う。
+ * 予約を直列化して別のプロセスで復元した場合は見分けられない。それを防ぐには
+ * 予約ごとの ID を DB に持たせる必要があり、移行の SQL が要るのでここでは扱わない。
+ */
+export async function settleOnce(reservation: Reservation, write: () => Promise<void>): Promise<void> {
+  if (settledReservations.has(reservation)) {
+    throw new ReservationAlreadySettledError(reservation);
+  }
+  settledReservations.add(reservation);
+  await write();
+}
+
+/**
  * 純粋関数: SQL/Firestore 側の予約意味論のミラー実装。
  * （実ストレージが真実源。この関数はテストとドキュメントのため）
  */
@@ -112,9 +152,15 @@ export interface TenantUsageGuard {
    * 返された Reservation を finalize()/release() にそのまま渡すこと。
    */
   reserve(tenantId: string, tokens: number): Promise<Reservation | null>;
-  /** 呼び出し成功後、実測トークンとの差分を予約時バケットに対して補正する。 */
+  /**
+   * 呼び出し成功後、実測トークンとの差分を予約時バケットに対して補正する。
+   * 精算は1つの予約につき1回だけ。2回目は ReservationAlreadySettledError を投げる。
+   */
   finalize(reservation: Reservation, actualTokens: number): Promise<void>;
-  /** 呼び出し失敗時、予約分を予約時バケットへ返却する。 */
+  /**
+   * 呼び出し失敗時、予約分を予約時バケットへ返却する。
+   * finalize と合わせて、精算は1つの予約につき1回だけ。
+   */
   release(reservation: Reservation): Promise<void>;
 }
 
@@ -212,7 +258,16 @@ export class InMemoryTenantUsageGuard implements TenantUsageGuard {
   }
 
   async finalize(reservation: Reservation, actualTokens: number): Promise<void> {
-    const delta = reservationAdjustment(reservation.estimatedTokens, actualTokens);
+    await settleOnce(reservation, async () =>
+      this.adjust(reservation, reservationAdjustment(reservation.estimatedTokens, actualTokens)),
+    );
+  }
+
+  async release(reservation: Reservation): Promise<void> {
+    await settleOnce(reservation, async () => this.adjust(reservation, -reservation.estimatedTokens));
+  }
+
+  private adjust(reservation: Reservation, delta: number): void {
     if (delta === 0) return;
 
     // 予約時のバケットキーに対して補正する — now() を再計算しない
@@ -221,10 +276,6 @@ export class InMemoryTenantUsageGuard implements TenantUsageGuard {
     const mKey = `${reservation.tenantId}_${reservation.monthlyKey}`;
     this.dailyUsed.set(dKey, Math.max(0, (this.dailyUsed.get(dKey) ?? 0) + delta));
     this.monthlyUsed.set(mKey, Math.max(0, (this.monthlyUsed.get(mKey) ?? 0) + delta));
-  }
-
-  async release(reservation: Reservation): Promise<void> {
-    await this.finalize(reservation, 0);
   }
 
   /**

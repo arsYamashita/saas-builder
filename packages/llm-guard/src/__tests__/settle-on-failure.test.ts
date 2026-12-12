@@ -86,28 +86,42 @@ describe("settleOnFailure", () => {
     expect(guard.getMonthlyUsed(TENANT)).toBe(500 + ESTIMATE);
   });
 
-  it("release が投げても settleOnFailure は投げない", async () => {
+  // release に失敗したことを呼び出し側が戻り値で知れること（PR #73 の Codex P2）
+  it("release が投げても settleOnFailure は投げず、release_failed を返す", async () => {
     const { reservation } = await setup();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const guard = {
       finalize: vi.fn(),
       release: vi.fn().mockRejectedValue(new Error("db down")),
     };
-    await expect(settleOnFailure(guard, reservation, withStatus(429))).resolves.toBe("released");
+    await expect(settleOnFailure(guard, reservation, withStatus(429))).resolves.toBe("release_failed");
     expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
 
-  it("finalize が投げても settleOnFailure は投げない", async () => {
+  it("finalize が投げても settleOnFailure は投げず、finalize_failed を返す", async () => {
     const { reservation } = await setup();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const guard = {
       finalize: vi.fn().mockRejectedValue(new Error("db down")),
       release: vi.fn(),
     };
-    await expect(settleOnFailure(guard, reservation, new Error("timeout"))).resolves.toBe("finalized_estimate");
+    await expect(settleOnFailure(guard, reservation, new Error("timeout"))).resolves.toBe("finalize_failed");
     expect(guard.finalize).toHaveBeenCalledWith(reservation, ESTIMATE);
     expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+});
+
+// 同じ予約を二度精算すると、ほかの予約の使用量まで減らせていた（PR #73 の Codex P2）
+describe("settleOnFailure — 同じ予約の二重精算", () => {
+  it("同じ予約を二度 release しても、ほかの使用量は減らない", async () => {
+    const { guard, reservation } = await setup();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(settleOnFailure(guard, reservation, withStatus(429))).resolves.toBe("released");
+    await expect(settleOnFailure(guard, reservation, withStatus(429))).resolves.toBe("release_failed");
+    expect(guard.getMonthlyUsed(TENANT)).toBe(500);
+    expect(guard.getDailyUsed(TENANT)).toBe(500);
     warn.mockRestore();
   });
 });

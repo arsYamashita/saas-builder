@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
+import Anthropic from "@anthropic-ai/sdk";
 import {
   analyzeDiff,
+  retryDelayMs,
+  isRetryableCallError,
+  DEFAULT_ANALYZE_RETRY,
   createAnthropicClaudeClient,
   totalTokensFromUsage,
   AiApiUnavailableError,
@@ -54,6 +58,8 @@ function makeDeps(client: ClaudeMessagesClient | null) {
     usageGuard: new InMemoryTenantUsageGuard(1_000_000),
     alertSink: new InMemoryAlertSink(),
     failureTracker: new FailureThresholdTracker(60, 3),
+    // 再試行の待ちは試験では入れない（待った時間は sleeps に残す）
+    sleep: vi.fn(async (_ms: number) => {}),
   };
 }
 
@@ -110,7 +116,8 @@ describe("analyzeDiff", () => {
       const client: ClaudeMessagesClient = {
         messages: { create: vi.fn().mockRejectedValue(failure) },
       };
-      const deps = makeDeps(client);
+      // 1回の試行の精算だけを見る（再試行は別の describe で見る）
+      const deps = { ...makeDeps(client), retry: { maxAttempts: 1 } };
 
       await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
       expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000);
@@ -367,13 +374,339 @@ describe("createAnthropicClaudeClient — SDK の自動再試行と予約の精�
     vi.stubGlobal("fetch", fetchMock);
     try {
       const deps = makeDeps(createAnthropicClaudeClient("test-key"));
-      await expect(analyzeDiff(makeRequest(), deps)).rejects.toMatchObject({ status: 502 });
-      // SDK は自分で再試行しない。1回の予約に対して上流へ送るのは1回だけ。
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      // 502 は見込み額で確定し、台帳に残る
+      const reserve = vi.spyOn(deps.usageGuard, "reserve");
+      await expect(analyzeDiff(makeRequest(), deps)).rejects.toMatchObject({ status: 429 });
+      // SDK は自分で再試行しない。analyzeDiff が試行ごとに予約を取り直し、
+      // 1回の予約に対して上流へ送るのは1回だけ。
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(reserve).toHaveBeenCalledTimes(3);
+      // 502 の分は見込み額で確定して台帳に残り、429 の2回分は戻る
       expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000);
+      // 失敗の記録は最後に1回だけ
+      expect(deps.alertSink.failures.filter((f) => f.reason === "call_error")).toHaveLength(1);
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("一時的な 429 のあとに成功すれば、analyzeDiff は成功する（retry-after-ms の待ちに従う）", async () => {
+    const ok = new Response(
+      JSON.stringify({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "test-model",
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+        usage: { input_tokens: 1200, output_tokens: 300 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const limited = new Response(
+      JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "rate limited" } }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after-ms": "1200" } },
+    );
+    const responses = [limited, ok];
+    const fetchMock = vi.fn(async () => responses.shift()!);
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const deps = makeDeps(createAnthropicClaudeClient("test-key"));
+      const result = await analyzeDiff(makeRequest(), deps);
+      expect(result.subsidyName).toBe(VALID_EXTRACTION.subsidyName);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(deps.sleep).toHaveBeenCalledWith(1200);
+      // 429 の予約は戻り、成功した試行の実測だけが残る
+      expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(1500);
+      expect(deps.alertSink.failures).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+// #73 で SDK の自動再試行を切った (maxRetries: 0)。一時的な 429 や 529 で analyzeDiff が
+// 前より失敗しやすくなったので、予約を取り直してから呼び直す。
+describe("analyzeDiff — 予約を取り直してから呼び直す", () => {
+  const SUCCESS: Parameters<typeof makeClient>[0] = {
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+    usage: { input_tokens: 1200, output_tokens: 300 },
+  };
+  const withStatus = (status: number, headers?: Record<string, string>) =>
+    Object.assign(new Error(`status ${status}`), { status, ...(headers ? { headers: new Headers(headers) } : {}) });
+
+  function sequence(...steps: Array<Error | Parameters<typeof makeClient>[0]>): ReturnType<typeof makeClient> {
+    const create = vi.fn();
+    for (const step of steps) {
+      if (step instanceof Error) create.mockRejectedValueOnce(step);
+      else create.mockResolvedValueOnce(step);
+    }
+    return { messages: { create } };
+  }
+
+  it("429 のあとに成功すれば成功し、429 の予約は戻る", async () => {
+    const client = sequence(withStatus(429), SUCCESS);
+    const deps = makeDeps(client);
+    const result = await analyzeDiff(makeRequest(), deps);
+    expect(result.confidence).toBe("high");
+    expect(client.messages.create).toHaveBeenCalledTimes(2);
+    expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(1500);
+    expect(deps.alertSink.failures).toHaveLength(0);
+  });
+
+  it("529 のあとに成功すれば成功し、529 の見込み額は台帳に残る", async () => {
+    const client = sequence(withStatus(529), SUCCESS);
+    const deps = makeDeps(client);
+    await analyzeDiff(makeRequest(), deps);
+    expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000 + 1500);
+  });
+
+  it("通信断（APIConnectionError）のあとも呼び直す", async () => {
+    const client = sequence(new Anthropic.APIConnectionError({ message: "socket hang up" }), SUCCESS);
+    const deps = makeDeps(client);
+    await analyzeDiff(makeRequest(), deps);
+    expect(client.messages.create).toHaveBeenCalledTimes(2);
+    expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000 + 1500);
+  });
+
+  it("試行は既定で3回まで。上限まで失敗したら最後のエラーを投げ、失敗の記録は1回", async () => {
+    const last = withStatus(529);
+    const client = sequence(withStatus(529), withStatus(529), last, SUCCESS);
+    const deps = makeDeps(client);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(last);
+    expect(client.messages.create).toHaveBeenCalledTimes(3);
+    expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(3 * 8000);
+    expect(deps.alertSink.failures.filter((f) => f.reason === "call_error")).toHaveLength(1);
+  });
+
+  it("待ちは指数で増え、上限で頭打ちになる", async () => {
+    const client = sequence(withStatus(529), withStatus(529), withStatus(529), withStatus(529), SUCCESS);
+    const deps = { ...makeDeps(client), retry: { maxAttempts: 5, baseDelayMs: 1000, maxDelayMs: 3000 } };
+    await analyzeDiff(makeRequest(), deps);
+    const waits = deps.sleep.mock.calls.map(([ms]) => ms);
+    expect(waits).toHaveLength(4);
+    // 1000, 2000, 3000(頭打ち), 3000 から最大25%を引いた値
+    expect(waits[0]).toBeGreaterThan(750);
+    expect(waits[0]).toBeLessThanOrEqual(1000);
+    expect(waits[1]).toBeGreaterThan(1500);
+    expect(waits[1]).toBeLessThanOrEqual(2000);
+    for (const w of waits.slice(2)) {
+      expect(w).toBeGreaterThan(2250);
+      expect(w).toBeLessThanOrEqual(3000);
+    }
+  });
+
+  it("retry-after が待ちの上限を超えるときは呼び直さない", async () => {
+    const failure = withStatus(429, { "retry-after": "120" });
+    const client = sequence(failure, SUCCESS);
+    const deps = makeDeps(client);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(client.messages.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("x-should-retry: false なら呼び直さない", async () => {
+    const failure = withStatus(529, { "x-should-retry": "false" });
+    const client = sequence(failure, SUCCESS);
+    const deps = makeDeps(client);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(client.messages.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([400, 401, 403, 404, 413])("status %i は呼び直さない", async (status) => {
+    const failure = withStatus(status);
+    const client = sequence(failure, SUCCESS);
+    const deps = makeDeps(client);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(client.messages.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("状態の無いふつうの失敗（中断など）は呼び直さない", async () => {
+    const failure = new Error("aborted");
+    const client = sequence(failure, SUCCESS);
+    const deps = makeDeps(client);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(client.messages.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("取り直しの予約が上限で断られたら、呼び直さずに最後の上流のエラーを投げる", async () => {
+    const failure = withStatus(529);
+    const client = sequence(failure, SUCCESS);
+    // 月 10000。1回目の 529 で 8000 が残るので、2回目の 8000 は予約できない
+    const deps = { ...makeDeps(client), usageGuard: new InMemoryTenantUsageGuard(10_000) };
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(client.messages.create).toHaveBeenCalledTimes(1);
+    expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000);
+  });
+});
+
+// release の失敗を呼び出し側が知れなかった（PR #73 の Codex P2）
+describe("analyzeDiff — 精算の書き込みの失敗をアラートに回す", () => {
+  it("release が失敗したら usage_settle_error を記録する", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rejection = Object.assign(new Error("bad request"), { status: 400 });
+    const client: ReturnType<typeof makeClient> = { messages: { create: vi.fn().mockRejectedValue(rejection) } };
+    const deps = makeDeps(client);
+    vi.spyOn(deps.usageGuard, "release").mockRejectedValue(new Error("db down"));
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(rejection);
+    const reasons = deps.alertSink.failures.map((f) => f.reason);
+    expect(reasons).toContain("usage_settle_error");
+    expect(reasons).toContain("call_error");
+    warn.mockRestore();
+  });
+});
+
+// 1周目の Codex レビューの P2 と P3
+describe("analyzeDiff — 再試行の設定と精算の記録の失敗", () => {
+  const withStatus = (status: number) => Object.assign(new Error(`status ${status}`), { status });
+
+  it.each([
+    [{ maxAttempts: Infinity }],
+    [{ maxAttempts: 0 }],
+    [{ maxAttempts: 1.5 }],
+    [{ maxAttempts: 11 }],
+    [{ maxDelayMs: NaN }],
+    [{ baseDelayMs: -1 }],
+    [{ maxDelayMs: Infinity }],
+    [{ maxRetryAfterMs: -5 }],
+  ])("不正な設定 %o は予約と送信の前に RangeError で止める", async (retry) => {
+    const create = vi.fn();
+    const deps = { ...makeDeps({ messages: { create } }), retry };
+    const reserve = vi.spyOn(deps.usageGuard, "reserve");
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBeInstanceOf(RangeError);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("usage_settle_error の記録先が投げても、上流のエラーをそのまま投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rejection = withStatus(400);
+    const deps = makeDeps({ messages: { create: vi.fn().mockRejectedValue(rejection) } });
+    vi.spyOn(deps.usageGuard, "release").mockRejectedValue(new Error("db down"));
+    const original = deps.alertSink.recordFailure.bind(deps.alertSink);
+    vi.spyOn(deps.alertSink, "recordFailure").mockImplementation(async (event) => {
+      if (event.reason === "usage_settle_error") throw new Error("alert sink down");
+      return original(event);
+    });
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(rejection);
+    expect(deps.alertSink.failures.map((f) => f.reason)).toContain("call_error");
+    warn.mockRestore();
+  });
+
+  it("成功したあとの確定の書き込みが失敗したら、usage_settle_error を記録して投げる", async () => {
+    const deps = makeDeps(
+      makeClient({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+        usage: { input_tokens: 1200, output_tokens: 300 },
+      }),
+    );
+    const dbErr = new Error("db down");
+    vi.spyOn(deps.usageGuard, "finalize").mockRejectedValue(dbErr);
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(dbErr);
+    expect(deps.alertSink.failures.map((f) => f.reason)).toEqual(["usage_settle_error"]);
+  });
+
+  it("取り直しの予約が投げたら呼び直さず、上流のエラーを投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failure = withStatus(529);
+    const create = vi.fn().mockRejectedValueOnce(failure);
+    const deps = makeDeps({ messages: { create } });
+    const reserve = deps.usageGuard.reserve.bind(deps.usageGuard);
+    vi.spyOn(deps.usageGuard, "reserve")
+      .mockImplementationOnce(reserve)
+      .mockRejectedValueOnce(new Error("db down"));
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("日次の上限で取り直しの予約が断られたら呼び直さない", async () => {
+    const failure = withStatus(529);
+    const create = vi.fn().mockRejectedValueOnce(failure);
+    const deps = { ...makeDeps({ messages: { create } }), usageGuard: new InMemoryTenantUsageGuard(1_000_000, { dailyTokenLimit: 10_000 }) };
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(deps.usageGuard.getDailyUsed("tenant-1")).toBe(8000);
+  });
+});
+
+describe("retryDelayMs — 上流が指定する待ち", () => {
+  const err = (headers: Record<string, string>) => Object.assign(new Error("x"), { status: 429, headers: new Headers(headers) });
+
+  it("retry-after-ms が 0 のときは retry-after (秒) に従う", () => {
+    expect(retryDelayMs(err({ "retry-after-ms": "0", "retry-after": "2" }), 1, DEFAULT_ANALYZE_RETRY)).toBe(2000);
+  });
+
+  it("retry-after の HTTP の日時にも従う", () => {
+    const now = Date.parse("2026-12-12T00:00:00Z");
+    const at = new Date(now + 3000).toUTCString();
+    expect(retryDelayMs(err({ "retry-after": at }), 1, DEFAULT_ANALYZE_RETRY, now)).toBe(3000);
+  });
+
+  it("retry-after-ms が正ならそれに従う", () => {
+    expect(retryDelayMs(err({ "retry-after-ms": "750", "retry-after": "2" }), 1, DEFAULT_ANALYZE_RETRY)).toBe(750);
+  });
+});
+
+// 2周目の Codex レビューの P2
+describe("analyzeDiff — 2周目の指摘", () => {
+  it("call_error の記録先も投げるとき、上流のエラーをそのまま投げる", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const failure = Object.assign(new Error("overloaded"), { status: 529 });
+    const deps = { ...makeDeps({ messages: { create: vi.fn().mockRejectedValue(failure) } }), retry: { maxAttempts: 1 } };
+    vi.spyOn(deps.alertSink, "recordFailure").mockRejectedValue(new Error("alert sink down"));
+    await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+    warn.mockRestore();
+  });
+
+  it("retry-after が 8 秒を少し超えても 60 秒までは待って呼び直す", async () => {
+    const limited = Object.assign(new Error("rate limited"), { status: 429, headers: new Headers({ "retry-after": "10" }) });
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(limited)
+      .mockResolvedValueOnce({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+        usage: { input_tokens: 1200, output_tokens: 300 },
+      });
+    const deps = makeDeps({ messages: { create } });
+    await analyzeDiff(makeRequest(), deps);
+    expect(deps.sleep).toHaveBeenCalledWith(10_000);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Neon の指摘
+describe("analyzeDiff — Neon の指摘", () => {
+  const success = {
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+    usage: { input_tokens: 1200, output_tokens: 300 },
+  };
+
+  it("HTTP の日時の retry-after は deps.now の時計で待ちを決める", async () => {
+    const now = new Date("2030-01-01T00:00:00Z");
+    const limited = Object.assign(new Error("rate limited"), {
+      status: 429,
+      headers: new Headers({ "retry-after": new Date(now.getTime() + 5000).toUTCString() }),
+    });
+    const create = vi.fn().mockRejectedValueOnce(limited).mockResolvedValueOnce(success);
+    const deps = { ...makeDeps({ messages: { create } }), now: () => now };
+    await analyzeDiff(makeRequest(), deps);
+    expect(deps.sleep).toHaveBeenCalledWith(5000);
+  });
+
+  it("retry の項目に undefined を渡したら既定値を使う", async () => {
+    const create = vi.fn().mockResolvedValue(success);
+    const deps = { ...makeDeps({ messages: { create } }), retry: { maxAttempts: undefined, maxDelayMs: undefined } };
+    await expect(analyzeDiff(makeRequest(), deps)).resolves.toBeDefined();
+  });
+
+  it("ふつうのオブジェクトのヘッダーも大文字と小文字を区別しない", () => {
+    const err = Object.assign(new Error("x"), { status: 529, headers: { "X-Should-Retry": "false", "Retry-After": "2" } });
+    expect(isRetryableCallError(err)).toBe(false);
+    expect(retryDelayMs(err, 1, DEFAULT_ANALYZE_RETRY)).toBe(2000);
   });
 });

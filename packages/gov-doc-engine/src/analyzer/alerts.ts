@@ -23,6 +23,9 @@
  * どちらも AI 呼び出しの失敗ではないが、「監視パイプラインが静かに死ぬ」という点で
  * ai_api_silent_degradation_no_alert と同種の問題のため、同じアラート経路に流す
  * (Codex P2 対応)。
+ * "usage_settle_error" は失敗した呼び出しの予約の精算(release/finalize)を台帳に
+ * 書けなかったことを表す。DB の障害や同じ予約の二重精算で起き、黙っていると
+ * 使用量の台帳が実際とずれたまま気づけない (PR #73 の Codex P2)。
  */
 export type AiFailureReason =
   | "api_key_missing"
@@ -31,7 +34,8 @@ export type AiFailureReason =
   | "refusal"
   | "selector_missing"
   | "source_moved"
-  | "unsourced_numeric";
+  | "unsourced_numeric"
+  | "usage_settle_error";
 
 export interface AiFailureEvent {
   pipeline: string;

@@ -57,7 +57,12 @@ export {
   AiUsageLimitExceededError,
   AiResponseParseError,
   AiRefusalError,
+  DEFAULT_ANALYZE_RETRY,
+  isRetryableCallError,
+  resolveRetryOptions,
+  retryDelayMs,
   type AnalyzeDiffDeps,
+  type AnalyzeDiffRetryOptions,
   type ClaudeMessagesClient,
   type ClaudeMessageResponse,
 } from "./analyzer/claude-client";
