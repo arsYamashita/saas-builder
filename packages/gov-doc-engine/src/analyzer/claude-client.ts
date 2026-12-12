@@ -148,8 +148,11 @@ function headerOf(err: unknown, name: string): string | null {
   const headers = (err as { headers?: unknown } | null)?.headers;
   if (!headers || typeof headers !== "object") return null;
   if (typeof (headers as Headers).get === "function") return (headers as Headers).get(name);
-  const value = (headers as Record<string, unknown>)[name];
-  return typeof value === "string" ? value : null;
+  // ふつうのオブジェクトでも、Headers と同じく名前の大文字と小文字を区別しない。
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (key.toLowerCase() === name && typeof value === "string") return value;
+  }
+  return null;
 }
 
 /**
@@ -209,7 +212,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  * Infinity や NaN を通すと、429 が続いたときに予約が戻り続けて止まらなくなるため。
  */
 export function resolveRetryOptions(options: AnalyzeDiffRetryOptions = {}): Required<AnalyzeDiffRetryOptions> {
-  const merged = { ...DEFAULT_ANALYZE_RETRY, ...options };
+  // undefined を渡された項目は既定値にする (スプレッドだと undefined で上書きされる)。
+  const merged: Required<AnalyzeDiffRetryOptions> = {
+    maxAttempts: options.maxAttempts ?? DEFAULT_ANALYZE_RETRY.maxAttempts,
+    baseDelayMs: options.baseDelayMs ?? DEFAULT_ANALYZE_RETRY.baseDelayMs,
+    maxDelayMs: options.maxDelayMs ?? DEFAULT_ANALYZE_RETRY.maxDelayMs,
+    maxRetryAfterMs: options.maxRetryAfterMs ?? DEFAULT_ANALYZE_RETRY.maxRetryAfterMs,
+  };
   const { maxAttempts, baseDelayMs, maxDelayMs, maxRetryAfterMs } = merged;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS_LIMIT) {
     throw new RangeError(`retry.maxAttempts must be an integer from 1 to ${MAX_ATTEMPTS_LIMIT}`);
@@ -306,7 +315,7 @@ export async function analyzeDiff(
 
       let next: Awaited<ReturnType<TenantUsageGuard["reserve"]>> = null;
       if (attempt < maxAttempts && isRetryableCallError(err)) {
-        const wait = retryDelayMs(err, attempt, retry);
+        const wait = retryDelayMs(err, attempt, retry, now().getTime());
         if (wait !== null) {
           await sleep(wait);
           // 取り直しの予約が上限で断られたら、呼び直さずに上流のエラーを返す。

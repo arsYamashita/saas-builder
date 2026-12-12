@@ -3,6 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import {
   analyzeDiff,
   retryDelayMs,
+  isRetryableCallError,
   DEFAULT_ANALYZE_RETRY,
   createAnthropicClaudeClient,
   totalTokensFromUsage,
@@ -674,5 +675,38 @@ describe("analyzeDiff — 2周目の指摘", () => {
     await analyzeDiff(makeRequest(), deps);
     expect(deps.sleep).toHaveBeenCalledWith(10_000);
     expect(create).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Neon の指摘
+describe("analyzeDiff — Neon の指摘", () => {
+  const success = {
+    stop_reason: "end_turn",
+    content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+    usage: { input_tokens: 1200, output_tokens: 300 },
+  };
+
+  it("HTTP の日時の retry-after は deps.now の時計で待ちを決める", async () => {
+    const now = new Date("2030-01-01T00:00:00Z");
+    const limited = Object.assign(new Error("rate limited"), {
+      status: 429,
+      headers: new Headers({ "retry-after": new Date(now.getTime() + 5000).toUTCString() }),
+    });
+    const create = vi.fn().mockRejectedValueOnce(limited).mockResolvedValueOnce(success);
+    const deps = { ...makeDeps({ messages: { create } }), now: () => now };
+    await analyzeDiff(makeRequest(), deps);
+    expect(deps.sleep).toHaveBeenCalledWith(5000);
+  });
+
+  it("retry の項目に undefined を渡したら既定値を使う", async () => {
+    const create = vi.fn().mockResolvedValue(success);
+    const deps = { ...makeDeps({ messages: { create } }), retry: { maxAttempts: undefined, maxDelayMs: undefined } };
+    await expect(analyzeDiff(makeRequest(), deps)).resolves.toBeDefined();
+  });
+
+  it("ふつうのオブジェクトのヘッダーも大文字と小文字を区別しない", () => {
+    const err = Object.assign(new Error("x"), { status: 529, headers: { "X-Should-Retry": "false", "Retry-After": "2" } });
+    expect(isRetryableCallError(err)).toBe(false);
+    expect(retryDelayMs(err, 1, DEFAULT_ANALYZE_RETRY)).toBe(2000);
   });
 });
