@@ -26,10 +26,22 @@ import type { SubsidyExtraction } from "./schema";
  * ReDoS 対策: 可変長の数字パターンを繰り返しの内側で入れ子にしない。数字の桁数は
  * 上限 13 桁 (通貨として十分) に固定し、金額表現の繰り返し境界には必ず単位を置く。
  * これにより純粋な数字列が複数トークンへ指数分割されない。
+ * 長さの決まらない数字 (\d+) で始まる除外の式と数字の式は、数字の並びの先頭からだけ
+ * 照合する。長い数字の並びで照合の時間が長さの2乗に増えるのを防ぐ。
  */
 
 // 桁数を 13 に制限した数値 (ReDoS 回避。最大 ~10 兆で通貨として十分)。
-const NUM = String.raw`\d{1,13}(?:,\d{3})*(?:\.\d{1,10})?`;
+// 数字の式は2通りの始まり方を持つ。
+//   1. 数字の並びの先頭から (?<!\d): カンマ区切りの組を続けて読む。ただし直前が
+//      「数字,」で、そこから3桁が続く位置 (桁区切りの組の先頭) からは始めない。
+//   2. 数字の並びの途中から: 13 桁までを読み、並びの終わりで止まり、カンマの組へは
+//      続かない ((?![\d,]))。14 桁以上の並び (先頭のゼロ埋めなど) の末尾を今までどおり拾う。
+// 並びの途中や組の先頭から組を続けて読み直すと、長いカンマ区切りの数で照合の時間が
+// 長さの2乗に増える。組の数には上限を置かない (上限を置くと長い金額を分けて拾い、
+// 本文に無い金額を根拠ありにする。#90 の Codex P1)。どちらの始まり方も、1か所から
+// 読む量は並び1つ分か 13 桁までに限られる。
+// 「定額1,2円」のように桁区切りに当たらないカンマのあとの数は、今までどおり拾う。
+const NUM = String.raw`(?:(?<!\d)(?!(?<=\d,)\d{3})\d{1,13}(?:,\d{3})*|\d{1,13}(?![\d,]))(?:\.\d{1,10})?`;
 const UNIT_CLASS = String.raw`[億万萬千百十]`;
 // 金額の中で許す空白は半角の空白だけ (全角の空白は NFKC で半角になる)。
 // 改行とタブは表のセル・行・ブロックの境界なので、金額の続きとして読まない。
@@ -52,19 +64,24 @@ const RANGE_RE = new RegExp(String.raw`(${NUM})(${SP}*[〜~]${SP}*)(${AMOUNT})`,
 // 「条・項・号・章・節・款・表の番号」だけ。期間・件数・率は残す。
 // 先頭が省略できる式には先読みを付け、空白の各位置から \s* を試し直さない
 // (長い空白列で照合時間が空白の数の2乗に増えるのを防ぐ)。
+// 長さの決まらない数字 (\d+) で始まる式には (?<!\d) を付け、数字の並びの先頭からだけ
+// 照合を始める。並びの途中の各位置から始めると、そのたびに並びの終わりまで読むので、
+// 長い数字の並びで照合の時間が桁数の2乗に増える (#86 の Codex 2周目の P2)。
+// 並びの途中から始まる一致は、先頭から始まる一致と終わりの条件が同じなので、
+// 先頭で外れれば途中でも外れる。消す範囲は変わらない。
 const DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
 const EXCLUDE_RES: RegExp[] = [
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
-  new RegExp(String.raw`\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*月\s*\d+\s*日`, "g"),
   new RegExp(String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`, "g"),
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月` + DUR, "g"),
   new RegExp(String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`, "g"),
   new RegExp(String.raw`\d{4}\s*年度?` + DUR, "g"),
-  new RegExp(String.raw`\d+\s*年度`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*年度`, "g"),
   new RegExp(String.raw`\d{1,2}\s*月` + DUR, "g"),
-  new RegExp(String.raw`(?=[第\d])第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
+  new RegExp(String.raw`(?=[第\d])(?:第\s*)?(?<!\d)\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
   new RegExp(String.raw`第\s*\d+\s*表`, "g"),
-  new RegExp(String.raw`(?:別表|附則)\s*第?\s*\d+`, "g"),
+  new RegExp(String.raw`(?:別表|附則)\s*(?:第\s*)?\d+`, "g"),
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),
   new RegExp(String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`, "g"),
 ];
@@ -156,6 +173,16 @@ function shouldConvert(s: string): boolean {
 }
 
 /**
+ * 末尾に続く和単位の列を返す。末尾から1回だけ読む (正規表現の [単位]+$ は単位の
+ * 各位置から終わりまで読み直すので、長い単位の列で長さの2乗の時間になる)。
+ */
+function trailingUnits(s: string): string {
+  let i = s.length;
+  while (i > 0 && "億万萬千百十".includes(s[i - 1])) i--;
+  return s.slice(i);
+}
+
+/**
  * 「5〜450万円」型の範囲で、下限 (数字のみ) に上限末尾の単位列全体を当てて展開する。
  * "5〜450万" -> "50000〜4500000"、"1〜2百万" -> "1000000〜2000000"。
  * 下限が自前の単位を持つ場合 ("5万〜450万") はこの正規表現に当たらない。
@@ -163,9 +190,9 @@ function shouldConvert(s: string): boolean {
 function expandRanges(text: string): string {
   return text.replace(RANGE_RE, (m, a: string, sep: string, b: string) => {
     // 上限 b の末尾にある連続した単位列 (百万 / 千万 / 万 / 億 等) を共有単位とする。
-    const unitSuffix = b.match(/[億万萬千百十]+$/);
+    const unitSuffix = trailingUnits(b);
     if (!unitSuffix) return m;
-    const low = plain(kanjiToNumber(a + unitSuffix[0]));
+    const low = plain(kanjiToNumber(a + unitSuffix));
     const high = shouldConvert(b) ? plain(kanjiToNumber(b)) : b;
     return `${low}${sep}${high}`;
   });
@@ -264,4 +291,25 @@ export function findUnsourcedFields(extraction: SubsidyExtraction, currentText: 
   if (date != null && !isDateGrounded(date, bodyDates)) out.push("applicationDeadline.date");
 
   return out;
+}
+
+/**
+ * 試験用。照合の式の複製を返す (本番のコードからは使わない)。本番の式そのものを
+ * 渡すと、試験の exec や test が lastIndex を動かし、本番の照合に影響しうるため。
+ */
+export function groundingPatternsForTest(): {
+  amount: RegExp;
+  range: RegExp;
+  number: RegExp;
+  exclusions: RegExp[];
+  trailingUnits: (s: string) => string;
+} {
+  const copy = (rx: RegExp) => new RegExp(rx.source, rx.flags);
+  return {
+    amount: copy(COMPOUND_RE),
+    range: copy(RANGE_RE),
+    number: copy(NUM_RE),
+    exclusions: EXCLUDE_RES.map(copy),
+    trailingUnits,
+  };
 }
