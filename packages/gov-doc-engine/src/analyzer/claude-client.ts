@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { settleOnFailure } from "@saas/llm-guard";
 import { resolveClaudeModel } from "../config/models";
 import { buildUserPrompt, SYSTEM_INSTRUCTIONS } from "./prompt";
 import { SUBSIDY_OUTPUT_JSON_SCHEMA } from "./output-schema";
@@ -69,11 +70,17 @@ export interface ClaudeMessagesClient {
 
 /**
  * 実 Anthropic SDK を ClaudeMessagesClient に適合させるファクトリ。
+ * 自動再試行は切ってある (maxRetries: 0)。再試行したいときは analyzeDiff を
+ * 呼び直し、試行ごとに予約と精算をやり直すこと。
  * SDK バージョン差異による型の結合はここに閉じ込め、呼び出し側は narrow interface
  * のみを意識すればよいようにする。
  */
 export function createAnthropicClaudeClient(apiKey: string): ClaudeMessagesClient {
-  const sdk = new Anthropic({ apiKey });
+  // SDK の自動再試行は切る。再試行があると、課金された可能性のある 502 や通信断の
+  // あとに 429 で終わった場合、analyzeDiff には最後の 429 だけが届き、予約を全額
+  // 戻してしまう (PR #73 の Codex P1)。1回の予約に対して上流へ送るのは1回だけにし、
+  // 失敗の精算は settleOnFailure がその1回の結果で決める。
+  const sdk = new Anthropic({ apiKey, maxRetries: 0 });
   return {
     messages: {
       create: (params) =>
@@ -153,7 +160,7 @@ export async function analyzeDiff(
       messages: [{ role: "user", content: buildUserPrompt(request) }],
     });
   } catch (err) {
-    await deps.usageGuard.release(reservation);
+    await settleOnFailure(deps.usageGuard, reservation, err);
     await recordAiFailure(
       deps.alertSink,
       deps.failureTracker,
