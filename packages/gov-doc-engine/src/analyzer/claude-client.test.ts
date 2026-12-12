@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   analyzeDiff,
+  createAnthropicClaudeClient,
   totalTokensFromUsage,
   AiApiUnavailableError,
   AiUsageLimitExceededError,
@@ -344,5 +345,35 @@ describe("totalTokensFromUsage / cache token accounting (Codex P2: cache分の�
     await analyzeDiff(makeRequest(), deps);
 
     expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(1500);
+  });
+});
+
+describe("createAnthropicClaudeClient — SDK の自動再試行と予約の精算 (PR #73 の Codex P1)", () => {
+  function jsonResponse(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json", "retry-after-ms": "0" },
+    });
+  }
+
+  it("502 のあとの再試行が 429 で終わっても、課金された可能性のある予約を戻さない", async () => {
+    // 課金された可能性のある 502 → 429 → 429 の順で返す上流
+    const responses = [
+      jsonResponse(502, { type: "error", error: { type: "api_error", message: "bad gateway" } }),
+      jsonResponse(429, { type: "error", error: { type: "rate_limit_error", message: "rate limited" } }),
+      jsonResponse(429, { type: "error", error: { type: "rate_limit_error", message: "rate limited" } }),
+    ];
+    const fetchMock = vi.fn(async () => responses.shift() ?? jsonResponse(429, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const deps = makeDeps(createAnthropicClaudeClient("test-key"));
+      await expect(analyzeDiff(makeRequest(), deps)).rejects.toMatchObject({ status: 502 });
+      // SDK は自分で再試行しない。1回の予約に対して上流へ送るのは1回だけ。
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // 502 は見込み額で確定し、台帳に残る
+      expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
