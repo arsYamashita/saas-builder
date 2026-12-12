@@ -173,6 +173,23 @@ describe("findUnsourcedFields — P1 ReDoS 耐性", () => {
     findUnsourcedFields(extraction({ max: 1 }), malicious);
     expect(performance.now() - start).toBeLessThan(1000);
   });
+  it.each([
+    ["単位のあとの長い空白", "1億" + " ".repeat(30_000) + "2円"],
+    ["数字のあとの長い空白", "1" + " ".repeat(30_000) + "円"],
+    ["文字のあいだの長い空白", "a" + " ".repeat(30_000) + "x"],
+  ])("%sでも空白の数に比例する時間で終わる", (_label, body) => {
+    const start = performance.now();
+    findUnsourcedFields(extraction({ max: 1 }), body);
+    expect(performance.now() - start).toBeLessThan(300);
+  });
+
+  it("単位のあとの空白と単位の無い長い数字が続いても短時間で終わる", () => {
+    // 単位のあとの先読み (数字のあとに単位が続くか) が失敗し続ける入力
+    const malicious = ("1万 " + "9".repeat(40) + " ").repeat(200) + "1万 1万 ".repeat(200);
+    const start = performance.now();
+    findUnsourcedFields(extraction({ max: 1 }), malicious);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
 });
 
 describe("findUnsourcedFields — P2 HTML の表示テキスト化", () => {
@@ -231,5 +248,72 @@ describe("findUnsourcedFields — P2 範囲の共有単位・空白", () => {
     expect(findUnsourcedFields(extraction({ max: 21_000_000 }), "補助率1/2 100万円")).toEqual([
       "amount.max",
     ]);
+  });
+});
+
+describe("findUnsourcedFields — 表のセルの境界をまたいで金額を続けない", () => {
+  it("隣のセルの件数「<td>100万</td><td>2件</td>」を金額の続きにしない", () => {
+    // 正しい 1,000,000 は根拠あり、連結した 1,000,002 は根拠なし（#75 の Codex P2）。
+    const body = "<table><tr><td>100万</td><td>2件</td></tr></table>";
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 1_000_002 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("金額が2つのセルに分かれた「<td>1億</td><td>2000万円</td>」を1つにまとめない", () => {
+    const body = "<table><tr><td>1億</td><td>2000万円</td></tr></table>";
+    expect(findUnsourcedFields(extraction({ min: 20_000_000, max: 100_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 120_000_000 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("見出しの行と値の行の境界もまたがない", () => {
+    const body = "<table><tr><th>上限額</th><td>500万円</td></tr><tr><td>30</td><td>件</td></tr></table>";
+    expect(findUnsourcedFields(extraction({ max: 5_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 5_000_030 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("素のテキストのタブ区切りと改行区切りでも隣の数字を続けない", () => {
+    for (const body of ["上限100万\t2件", "上限100万\n2件", "上限100万\r\n2件"]) {
+      expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
+      expect(findUnsourcedFields(extraction({ max: 1_000_002 }), body)).toEqual(["amount.max"]);
+    }
+  });
+
+  it("範囲の共有単位を別のセルへ当てない「<td>5〜</td><td>450万円</td>」", () => {
+    const body = "<table><tr><td>5〜</td><td>450万円</td></tr></table>";
+    expect(findUnsourcedFields(extraction({ max: 4_500_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ min: 50_000 }), body)).toEqual(["amount.min"]);
+  });
+
+  it("単位のあとの空白に単位の無い数字が続く「上限100万 200件」は連結しない", () => {
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), "上限100万 200件")).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 1_000_200 }), "上限100万 200件")).toEqual(["amount.max"]);
+  });
+});
+
+describe("findUnsourcedFields — 今まで通っていた金額の書き方を落とさない", () => {
+  it.each([
+    ["桁区切り", "上限1,000,000円", 1_000_000],
+    ["桁区切り+万", "上限1,000万円", 10_000_000],
+    ["全角の数字と桁区切り", "上限１，０００万円", 10_000_000],
+    ["全角の数字+億", "上限１億円", 100_000_000],
+    ["小数+億", "上限1.5億円", 150_000_000],
+    ["億と万の複合", "上限1億2000万円", 120_000_000],
+    ["億と万のあいだの空白", "上限1億 2000万円", 120_000_000],
+    ["全角の空白をはさんだ複合", "上限1億　2000万円", 120_000_000],
+    ["数字と単位のあいだの空白", "上限 1,000 万円", 10_000_000],
+    ["セルの中の金額", "<table><tr><td>上限額</td><td>1億2000万円</td></tr></table>", 120_000_000],
+    ["インラインタグで割れた金額", "<td>上限<strong>1億</strong>2000万円</td>", 120_000_000],
+  ])("%s「%s」は %i と一致する", (_label, body, value) => {
+    expect(findUnsourcedFields(extraction({ max: value }), body)).toEqual([]);
+  });
+
+  it.each([
+    ["共有単位の範囲", "補助額は5〜450万円", 50_000, 4_500_000],
+    ["全角チルダの範囲", "補助額は５～４５０万円", 50_000, 4_500_000],
+    ["両端に単位のある範囲", "補助額は50万円〜100万円", 500_000, 1_000_000],
+    ["百万の共有単位", "補助額は1〜2百万円", 1_000_000, 2_000_000],
+    ["空白入りの範囲", "補助額は 5 〜 450 万円", 50_000, 4_500_000],
+  ])("%s「%s」は下限 %i と上限 %i の両方が一致する", (_label, body, min, max) => {
+    expect(findUnsourcedFields(extraction({ min, max }), body)).toEqual([]);
   });
 });
