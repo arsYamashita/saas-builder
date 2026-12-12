@@ -26,10 +26,15 @@ import type { SubsidyExtraction } from "./schema";
  * ReDoS 対策: 可変長の数字パターンを繰り返しの内側で入れ子にしない。数字の桁数は
  * 上限 13 桁 (通貨として十分) に固定し、金額表現の繰り返し境界には必ず単位を置く。
  * これにより純粋な数字列が複数トークンへ指数分割されない。
+ * 長さの決まらない数字 (\d+) で始まる除外の式は数字の並びの先頭からだけ照合し、
+ * カンマの組の数にも上限を置く。長い数字の並びで照合の時間が長さの2乗に増えるのを防ぐ。
  */
 
 // 桁数を 13 に制限した数値 (ReDoS 回避。最大 ~10 兆で通貨として十分)。
-const NUM = String.raw`\d{1,13}(?:,\d{3})*(?:\.\d{1,10})?`;
+// カンマの組も 4 つまで (1,000,000,000,000 の桁) にする。上限が無いと、長い
+// カンマ区切りの数字で組の先頭ごとに照合を始め、そのたびに終わりまで読むので、
+// 照合の時間が長さの2乗に増える。
+const NUM = String.raw`\d{1,13}(?:,\d{3}){0,4}(?:\.\d{1,10})?`;
 const UNIT_CLASS = String.raw`[億万萬千百十]`;
 // 金額の中で許す空白は半角の空白だけ (全角の空白は NFKC で半角になる)。
 // 改行とタブは表のセル・行・ブロックの境界なので、金額の続きとして読まない。
@@ -52,17 +57,22 @@ const RANGE_RE = new RegExp(String.raw`(${NUM})(${SP}*[〜~]${SP}*)(${AMOUNT})`,
 // 「条・項・号・章・節・款・表の番号」だけ。期間・件数・率は残す。
 // 先頭が省略できる式には先読みを付け、空白の各位置から \s* を試し直さない
 // (長い空白列で照合時間が空白の数の2乗に増えるのを防ぐ)。
+// 長さの決まらない数字 (\d+) で始まる式には (?<!\d) を付け、数字の並びの先頭からだけ
+// 照合を始める。並びの途中の各位置から始めると、そのたびに並びの終わりまで読むので、
+// 長い数字の並びで照合の時間が桁数の2乗に増える (#86 の Codex 2周目の P2)。
+// 並びの途中から始まる一致は、先頭から始まる一致と終わりの条件が同じなので、
+// 先頭で外れれば途中でも外れる。消す範囲は変わらない。
 const DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
 const EXCLUDE_RES: RegExp[] = [
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
-  new RegExp(String.raw`\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*月\s*\d+\s*日`, "g"),
   new RegExp(String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`, "g"),
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月` + DUR, "g"),
   new RegExp(String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`, "g"),
   new RegExp(String.raw`\d{4}\s*年度?` + DUR, "g"),
-  new RegExp(String.raw`\d+\s*年度`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*年度`, "g"),
   new RegExp(String.raw`\d{1,2}\s*月` + DUR, "g"),
-  new RegExp(String.raw`(?=[第\d])第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
+  new RegExp(String.raw`(?=[第\d])(?:第\s*)?(?<!\d)\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
   new RegExp(String.raw`第\s*\d+\s*表`, "g"),
   new RegExp(String.raw`(?:別表|附則)\s*第?\s*\d+`, "g"),
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),
@@ -265,3 +275,13 @@ export function findUnsourcedFields(extraction: SubsidyExtraction, currentText: 
 
   return out;
 }
+
+/**
+ * 試験用。照合の式そのものを外から確かめるために出す (本番のコードからは使わない)。
+ */
+export const GROUNDING_PATTERNS_FOR_TEST = {
+  amount: COMPOUND_RE,
+  range: RANGE_RE,
+  number: NUM_RE,
+  exclusions: EXCLUDE_RES,
+} as const;

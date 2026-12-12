@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findUnsourcedFields } from "./grounding";
+import { findUnsourcedFields, GROUNDING_PATTERNS_FOR_TEST } from "./grounding";
 import type { SubsidyExtraction } from "./schema";
 
 function extraction(overrides: {
@@ -294,6 +294,9 @@ describe("findUnsourcedFields — 今まで通っていた金額の書き方を�
   it.each([
     ["桁区切り", "上限1,000,000円", 1_000_000],
     ["桁区切り+万", "上限1,000万円", 10_000_000],
+    ["4組の桁区切り", "上限1,000,000,000,000円", 1_000_000_000_000],
+    ["和暦の日付のあとの金額", "令和8年4月1日から上限100万円", 1_000_000],
+    ["条の番号のあとの金額", "第12条の2により上限100万円", 1_000_000],
     ["全角の数字と桁区切り", "上限１，０００万円", 10_000_000],
     ["全角の数字+億", "上限１億円", 100_000_000],
     ["小数+億", "上限1.5億円", 150_000_000],
@@ -315,5 +318,79 @@ describe("findUnsourcedFields — 今まで通っていた金額の書き方を�
     ["空白入りの範囲", "補助額は 5 〜 450 万円", 50_000, 4_500_000],
   ])("%s「%s」は下限 %i と上限 %i の両方が一致する", (_label, body, min, max) => {
     expect(findUnsourcedFields(extraction({ min, max }), body)).toEqual([]);
+  });
+});
+
+// 長い数字の並びで、除外の式 (和暦の日付、年月、条の番号) の照合が桁数の2乗の時間に
+// なっていた (1万6000桁で約4秒、#86 の Codex 2周目の P2)。式が数字の並びの途中の
+// 各位置から照合を始め、そのたびに並びの終わりまで読んでいたため。
+// 時間は測らず、照合を始められる位置の数と、1回の照合が読む長さで確かめる。
+describe("findUnsourcedFields — 長い数字の並びで照合の量が桁数に比例する", () => {
+  /** s のどの位置から rx の照合が成り立つか (sticky にして各位置で試す)。 */
+  function matchStarts(rx: RegExp, s: string): number[] {
+    const sticky = new RegExp(rx.source, rx.flags.replace("g", "") + "y");
+    const starts: number[] = [];
+    for (let i = 0; i < s.length; i++) {
+      sticky.lastIndex = i;
+      if (sticky.test(s)) starts.push(i);
+    }
+    return starts;
+  }
+
+  /** 除外の式のうち、本文 s のどこかに当たる物だけ。 */
+  function exclusionsHitting(s: string): RegExp[] {
+    return GROUNDING_PATTERNS_FOR_TEST.exclusions.filter((rx) => matchStarts(rx, s).length > 0);
+  }
+
+  it.each([
+    ["和暦の日付", (n: number) => "令和" + "1".repeat(n) + "年4月5日"],
+    ["年月日", (n: number) => "1".repeat(n) + "年4月5日"],
+    ["月日", (n: number) => "1".repeat(n) + "月5日"],
+    ["年月", (n: number) => "1".repeat(n) + "年4月"],
+    ["年度", (n: number) => "1".repeat(n) + "年度"],
+    ["条の番号", (n: number) => "1".repeat(n) + "条"],
+    ["第何条", (n: number) => "第" + "1".repeat(n) + "条"],
+  ])("%s: 数字の並びの途中からは照合を始めない (始められる位置の数が桁数で増えない)", (_label, body) => {
+    const rxs = exclusionsHitting(body(20));
+    expect(rxs.length).toBeGreaterThan(0);
+    for (const rx of rxs) {
+      // 桁数を倍、4倍にしても、照合を始められる位置の数は変わらない。
+      // 直す前は、並びの途中の全ての位置から始められた (桁数に比例して増えた)。
+      const counts = [20, 40, 80].map((n) => matchStarts(rx, body(n)).length);
+      expect(counts, rx.source).toEqual([counts[0], counts[0], counts[0]]);
+    }
+  });
+
+  it("カンマ区切りの長い数字で、1回の照合が読む長さに上限がある", () => {
+    const { amount, number, range } = GROUNDING_PATTERNS_FOR_TEST;
+    for (const k of [50, 100, 200]) {
+      const s = "1" + ",000".repeat(k) + "万";
+      for (const rx of [amount, number]) {
+        const longest = Math.max(
+          ...matchStarts(rx, s).map((i) => {
+            const sticky = new RegExp(rx.source, "y");
+            sticky.lastIndex = i;
+            return sticky.exec(s)![0].length;
+          }),
+        );
+        // 1つの金額が持てるカンマの組は4つまで (最大 1,000,000,000,000 の桁)
+        expect(longest).toBeLessThanOrEqual(13 + 4 * 4 + 1);
+      }
+      const r = "1" + ",000".repeat(k) + "~5万";
+      for (const i of matchStarts(range, r)) {
+        const sticky = new RegExp(range.source, "y");
+        sticky.lastIndex = i;
+        expect(sticky.exec(r)![0].length).toBeLessThanOrEqual(13 + 4 * 4 + 4);
+      }
+    }
+  });
+
+  it.each([
+    ["長い数字のあとの年度", "1".repeat(3000) + "年度 上限100万円"],
+    ["長い数字のあとの条", "第" + "1".repeat(3000) + "条 上限100万円"],
+    ["長い数字のあとの年月日", "1".repeat(3000) + "年4月5日 上限100万円"],
+  ])("%s: 除外のあとも金額の照合は変わらない", (_label, body) => {
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 2_000_000 }), body)).toEqual(["amount.max"]);
   });
 });
