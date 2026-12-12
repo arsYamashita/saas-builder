@@ -14,8 +14,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       - run: npx tsc --noEmit 2>&1 | grep -v "^exports/" | tee /dev/stderr | (! grep "error TS")
 
@@ -26,8 +30,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       - run: npm run test:unit
 
@@ -44,8 +52,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       # Pull requests: GITHUB_BASE_REF is set by GitHub Actions, so
       # security-gate-check.ts diffs against origin/<base-branch>. Push
@@ -53,6 +65,28 @@ jobs:
       # the fallback in security-gate-check.ts always resolves.
       - run: git fetch origin main --quiet
       - run: npm run security:gate
+
+  dependency-audit:
+    name: Dependency Audit (npm audit, production high+)
+    runs-on: ubuntu-latest
+    steps:
+      # lockfile だけで監査するので npm ci は要らない。
+      # high 以上の本番依存の脆弱性で失敗する。直せない既知の件は
+      # .github/npm-audit-allowlist.json に理由と期限を書いて期限まで許可する。
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
+      - name: Self-test the audit gate
+        run: node --test .github/scripts/npm-audit-gate.selftest.mjs
+      - name: Check for known vulnerabilities (production, high+)
+        run: node .github/scripts/npm-audit-gate.mjs --level high --allowlist .github/npm-audit-allowlist.json
+      - name: Report all vulnerabilities including dev (non-blocking)
+        if: always()
+        run: npm audit --package-lock-only --workspaces --include-workspace-root || echo "::warning::開発依存を含めると脆弱性がある（この手順は止めない）"
 
   schema-drift-gate:
     name: Schema Drift Gate (structural)
@@ -64,8 +98,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       - run: npm run schema:drift:gate
 
@@ -97,8 +135,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       - name: Install jq + postgresql-client (psql)
         run: sudo apt-get update && sudo apt-get install -y jq postgresql-client
@@ -119,7 +161,11 @@ jobs:
 
   playwright:
     name: Playwright Smoke Tests
-    runs-on: ubuntu-latest
+    # ubuntu-latest は 2026年10月から Ubuntu 26.04 になり、Playwright 1.58.2 は
+    # 26.04 にブラウザを入れられない（"Playwright does not support chromium on
+    # ubuntu26.04-x64"）。最後に通っていた 24.04 に固定する。Playwright を 1.61
+    # 以上に上げたら ubuntu-latest に戻してよい。
+    runs-on: ubuntu-24.04
     needs: [typecheck, unit-tests]
     env:
       NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
@@ -132,8 +178,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       # webkit is required since playwright.config.ts gained the webkit /
       # logged-in-webkit projects (m5/webkit-e2e) — `npx playwright test`

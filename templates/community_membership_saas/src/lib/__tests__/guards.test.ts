@@ -7,7 +7,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // ─── Mock Supabase ───
 
 const mockMembershipSelect = vi.fn();
-const mockFrom = vi.fn(() => ({
+// 戻り値は unknown にする。mockMembershipChain() が別の形のチェーンを返すため。
+const mockFrom = vi.fn<(table: string) => unknown>(() => ({
   select: mockMembershipSelect,
 }));
 
@@ -33,6 +34,8 @@ const {
   GuardError,
   handleGuardError,
 } = await import("../guards");
+// 動的 import で得た GuardError は値なので、型として使う名前を別に作る。
+type GuardErrorInstance = InstanceType<typeof GuardError>;
 
 // ─── Helpers ───
 
@@ -135,8 +138,8 @@ describe("assertTenantAccess", () => {
     try {
       assertTenantAccess("t1", "t2");
     } catch (e) {
-      expect((e as GuardError).statusCode).toBe(403);
-      expect((e as GuardError).message).toBe("Cross-tenant access denied");
+      expect((e as GuardErrorInstance).statusCode).toBe(403);
+      expect((e as GuardErrorInstance).message).toBe("Cross-tenant access denied");
     }
   });
 });
