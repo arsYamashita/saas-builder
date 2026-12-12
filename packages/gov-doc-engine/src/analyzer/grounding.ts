@@ -45,7 +45,8 @@ const AMOUNT = String.raw`(?=[\d億万萬千百十])(?:${NUM})?(?:${SP}*${UNIT_C
 const NUM_RE = new RegExp(NUM, "g");
 const COMPOUND_RE = new RegExp(AMOUNT, "g");
 // 「5〜450万円」型の範囲。区切りは NFKC 後の 〜 (U+301C) と ~ (U+007E)。
-const RANGE_RE = new RegExp(String.raw`(${NUM})(\s*[〜~]\s*)(${AMOUNT})`, "g");
+// 区切りの前後も半角の空白だけを許し、共有単位を別のセルへ当てない。
+const RANGE_RE = new RegExp(String.raw`(${NUM})(${SP}*[〜~]${SP}*)(${AMOUNT})`, "g");
 
 // 除外規則 (数値抽出の前に本文から消す)。消すのは「暦の日付」と
 // 「条・項・号・章・節・款・表の番号」だけ。期間・件数・率は残す。

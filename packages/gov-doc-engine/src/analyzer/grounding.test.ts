@@ -278,6 +278,12 @@ describe("findUnsourcedFields — 表のセルの境界をまたいで金額を�
     }
   });
 
+  it("範囲の共有単位を別のセルへ当てない「<td>5〜</td><td>450万円</td>」", () => {
+    const body = "<table><tr><td>5〜</td><td>450万円</td></tr></table>";
+    expect(findUnsourcedFields(extraction({ max: 4_500_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ min: 50_000 }), body)).toEqual(["amount.min"]);
+  });
+
   it("単位のあとの空白に単位の無い数字が続く「上限100万 200件」は連結しない", () => {
     expect(findUnsourcedFields(extraction({ max: 1_000_000 }), "上限100万 200件")).toEqual([]);
     expect(findUnsourcedFields(extraction({ max: 1_000_200 }), "上限100万 200件")).toEqual(["amount.max"]);
