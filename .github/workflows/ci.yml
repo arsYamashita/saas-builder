@@ -11,8 +11,8 @@ jobs:
     name: TypeScript Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -27,8 +27,8 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -43,14 +43,14 @@ jobs:
     name: Security Regression Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # security-gate-check.ts diffs new supabase/migrations files
           # against the PR base branch (`git diff <base>...HEAD`), which
           # needs real history, not the default single-commit shallow
           # clone.
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -73,8 +73,8 @@ jobs:
       # lockfile だけで監査するので npm ci は要らない。
       # high 以上の本番依存の脆弱性で失敗する。直せない既知の件は
       # .github/npm-audit-allowlist.json に理由と期限を書いて期限まで許可する。
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
       - name: Verify Node.js >= 22.23.4
@@ -95,8 +95,8 @@ jobs:
       # Offline, deterministic — diffs two files already committed to the
       # repo (database.generated.ts vs. database.ts). No DB/Docker
       # dependency, cannot flake. See docs/schema-drift-guide.md.
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -132,8 +132,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -180,8 +180,8 @@ jobs:
       SUPABASE_SERVICE_ROLE_KEY: ci-dummy-service-role-key
       NEXT_PUBLIC_APP_URL: http://localhost:3000
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '22.23.4'
           cache: npm
@@ -196,7 +196,7 @@ jobs:
       # runner with "browserType.launch: Executable doesn't exist".
       - run: npx playwright install --with-deps chromium webkit
       - run: npx playwright test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: playwright-report
