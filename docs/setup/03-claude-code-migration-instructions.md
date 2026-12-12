@@ -43,8 +43,8 @@ Supabase Dashboard → Settings → Database → Database password に設定し�
 ```bash
 # Supabase の REST API で確認
 curl -s "https://ujzxysqdmengpekqfqyk.supabase.co/rest/v1/projects?select=id&limit=0" \
-  -H "apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVqenh5c3FkbWVuZ3Bla3FmcXlrIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MjkwODQ3NywiZXhwIjoyMDg4NDg0NDc3fQ.0YfZZuHq2tRLeTG-PVHa7n3pO-BVPYbg_pUdOZBOL78" \
-  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVqenh5c3FkbWVuZ3Bla3FmcXlrIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MjkwODQ3NywiZXhwIjoyMDg4NDg0NDc3fQ.0YfZZuHq2tRLeTG-PVHa7n3pO-BVPYbg_pUdOZBOL78"
+  -H "apikey: <SUPABASE_SERVICE_ROLE_KEY>" \
+  -H "Authorization: Bearer <SUPABASE_SERVICE_ROLE_KEY>"
 ```
 
 200 + `[]` が返ればテーブルは存在する。
