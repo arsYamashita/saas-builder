@@ -90,8 +90,8 @@ describe("analyzeDiff", () => {
     expect(client.messages.create).not.toHaveBeenCalled();
   });
 
-  it("releases the reservation and alerts when the provider rejects with an HTTP status", async () => {
-    const rejection = Object.assign(new Error("overloaded"), { status: 529 });
+  it("releases the reservation and alerts when the provider rejects with a 4xx status", async () => {
+    const rejection = Object.assign(new Error("rate limited"), { status: 429 });
     const client: ClaudeMessagesClient = {
       messages: { create: vi.fn().mockRejectedValue(rejection) },
     };
@@ -101,6 +101,21 @@ describe("analyzeDiff", () => {
     expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(0); // reservation released, no residual charge
     expect(deps.alertSink.failures.map((f) => f.reason)).toContain("call_error");
   });
+
+  it.each([500, 502, 529])(
+    "keeps the estimate charged when the provider fails with %i (may have been billed already)",
+    async (status) => {
+      const failure = Object.assign(new Error("upstream error"), { status });
+      const client: ClaudeMessagesClient = {
+        messages: { create: vi.fn().mockRejectedValue(failure) },
+      };
+      const deps = makeDeps(client);
+
+      await expect(analyzeDiff(makeRequest(), deps)).rejects.toBe(failure);
+      expect(deps.usageGuard.getMonthlyUsed("tenant-1")).toBe(8000);
+      expect(deps.alertSink.failures.map((f) => f.reason)).toContain("call_error");
+    },
+  );
 
   it("keeps the estimate charged and rethrows when the call fails without a status", async () => {
     const failure = new Error("socket hang up");

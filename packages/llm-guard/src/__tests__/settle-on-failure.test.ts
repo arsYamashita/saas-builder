@@ -20,8 +20,12 @@ function withStatus(status: unknown): Error {
 }
 
 describe("isProviderStatusRejection", () => {
-  it.each([400, 429, 500, 529, 599])("status %i は状態付きの拒否", (s) => {
+  it.each([400, 401, 403, 404, 413, 429, 499])("status %i は状態付きの拒否", (s) => {
     expect(isProviderStatusRejection(withStatus(s))).toBe(true);
+  });
+  // 5xx は上流が生成と課金を済ませたあとで返ることがあるので、戻してよい拒否に含めない
+  it.each([500, 502, 503, 504, 529, 599])("status %i は戻してよい拒否とみなさない", (s) => {
+    expect(isProviderStatusRejection(withStatus(s))).toBe(false);
   });
   it.each([200, 399, 600, "429", undefined, null, NaN])("status %s は拒否とみなさない", (s) => {
     expect(isProviderStatusRejection(withStatus(s))).toBe(false);
@@ -34,7 +38,7 @@ describe("isProviderStatusRejection", () => {
 });
 
 describe("settleOnFailure", () => {
-  it.each([400, 429, 500, 529])("status %i: 日次・月次とも予約前の値に戻る", async (status) => {
+  it.each([400, 429, 499])("status %i: 日次・月次とも予約前の値に戻る", async (status) => {
     const { guard, reservation } = await setup();
     const result = await settleOnFailure(guard, reservation, withStatus(status));
     expect(result).toBe("released");
@@ -54,6 +58,27 @@ describe("settleOnFailure", () => {
     expect(guard.getDailyUsed(TENANT)).toBe(500 + ESTIMATE);
   });
 
+  // 課金後に 5xx が返っても使用量が台帳から消えないこと（PR #73 の Codex P1）
+  it.each([500, 502, 504, 529])("status %i: 見込み額が使用量に残る", async (status) => {
+    const { guard, reservation } = await setup();
+    const result = await settleOnFailure(guard, reservation, withStatus(status));
+    expect(result).toBe("finalized_estimate");
+    expect(guard.getMonthlyUsed(TENANT)).toBe(500 + ESTIMATE);
+    expect(guard.getDailyUsed(TENANT)).toBe(500 + ESTIMATE);
+  });
+
+  it("5xx が続いても見込み額が積み上がり、月の上限で予約が止まる", async () => {
+    // 月 20000、日の上限は十分大きく。1回の見込みは 8000。
+    const guard = new InMemoryTenantUsageGuard(20_000, { dailyTokenLimit: 1_000_000 });
+    for (let i = 0; i < 2; i++) {
+      const r = (await guard.reserve(TENANT, ESTIMATE)) as Reservation;
+      expect(r).not.toBeNull();
+      await settleOnFailure(guard, r, withStatus(502));
+    }
+    expect(guard.getMonthlyUsed(TENANT)).toBe(2 * ESTIMATE);
+    expect(await guard.reserve(TENANT, ESTIMATE)).toBeNull();
+  });
+
   it.each([200, 399, 600, "429"])("status %s: 状態付きとみなさず見込み額で確定する", async (status) => {
     const { guard, reservation } = await setup();
     const result = await settleOnFailure(guard, reservation, withStatus(status));
@@ -68,7 +93,7 @@ describe("settleOnFailure", () => {
       finalize: vi.fn(),
       release: vi.fn().mockRejectedValue(new Error("db down")),
     };
-    await expect(settleOnFailure(guard, reservation, withStatus(529))).resolves.toBe("released");
+    await expect(settleOnFailure(guard, reservation, withStatus(429))).resolves.toBe("released");
     expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
