@@ -70,8 +70,8 @@ export interface ClaudeMessagesClient {
 
 /**
  * 実 Anthropic SDK を ClaudeMessagesClient に適合させるファクトリ。
- * 自動再試行は切ってある (maxRetries: 0)。再試行したいときは analyzeDiff を
- * 呼び直し、試行ごとに予約と精算をやり直すこと。
+ * 自動再試行は切ってある (maxRetries: 0)。再試行は analyzeDiff が受け持ち、
+ * 試行ごとに予約を取り直して精算する (retry オプション)。
  * SDK バージョン差異による型の結合はここに閉じ込め、呼び出し側は narrow interface
  * のみを意識すればよいようにする。
  */
@@ -103,6 +103,29 @@ export function createClaudeClientFromEnv(
   return createAnthropicClaudeClient(apiKey);
 }
 
+/**
+ * analyzeDiff の再試行の設定。SDK の自動再試行を切ったので (PR #73)、一時的な 429 や
+ * 529 で失敗しないよう analyzeDiff が呼び直す。既定は SDK の既定 (再試行2回) と同じ
+ * 3回の試行、待ちは 0.5 秒から倍にして 8 秒で頭打ち。
+ */
+export interface AnalyzeDiffRetryOptions {
+  /** 上流へ送る回数の上限 (最初の1回を含む)。1 で再試行しない。既定 3。 */
+  maxAttempts?: number;
+  /** 1回目の再試行の前の待ち (ミリ秒)。以後は倍にする。既定 500。 */
+  baseDelayMs?: number;
+  /**
+   * 待ちの上限 (ミリ秒)。既定 8000。retry-after がこれを超えるときは呼び直さない
+   * (上流が長く待てと言っているのに早く送り直しても、また断られるだけになる)。
+   */
+  maxDelayMs?: number;
+}
+
+export const DEFAULT_ANALYZE_RETRY: Required<AnalyzeDiffRetryOptions> = {
+  maxAttempts: 3,
+  baseDelayMs: 500,
+  maxDelayMs: 8000,
+};
+
 export interface AnalyzeDiffDeps {
   /** null の場合 ANTHROPIC_API_KEY 未設定として扱い、アラートを出して呼び出しをスキップする。 */
   client: ClaudeMessagesClient | null;
@@ -111,7 +134,63 @@ export interface AnalyzeDiffDeps {
   failureTracker: FailureThresholdTracker;
   model?: string;
   now?: () => Date;
+  retry?: AnalyzeDiffRetryOptions;
+  /** 再試行の前の待ち。試験で差し替える。既定は setTimeout。 */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+function headerOf(err: unknown, name: string): string | null {
+  const headers = (err as { headers?: unknown } | null)?.headers;
+  if (!headers || typeof headers !== "object") return null;
+  if (typeof (headers as Headers).get === "function") return (headers as Headers).get(name);
+  const value = (headers as Record<string, unknown>)[name];
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * 呼び直してよい失敗か。SDK の自動再試行と同じ条件にする: x-should-retry が
+ * あればそれに従い、無ければ 408、409、429、5xx と、接続の失敗 (APIConnectionError と
+ * その時間切れ)。中断や 4xx の拒否、状態の無いふつうの例外は呼び直さない。
+ */
+export function isRetryableCallError(err: unknown): boolean {
+  const shouldRetry = headerOf(err, "x-should-retry");
+  if (shouldRetry === "true") return true;
+  if (shouldRetry === "false") return false;
+  if (err instanceof Anthropic.APIConnectionError) return true;
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status !== "number") return false;
+  return status === 408 || status === 409 || status === 429 || (status >= 500 && status < 600);
+}
+
+/**
+ * 次の試行までの待ち (ミリ秒)。retry-after-ms、retry-after (秒か日時) があれば従い、
+ * それが maxDelayMs を超えるなら null (呼び直さない)。無ければ baseDelayMs から倍にして
+ * maxDelayMs で頭打ちにし、最大 25% を引いて揺らす。
+ */
+export function retryDelayMs(
+  err: unknown,
+  retryNumber: number,
+  options: Required<AnalyzeDiffRetryOptions>,
+  nowMs: number = Date.now(),
+): number | null {
+  let fromHeader: number | undefined;
+  const ms = headerOf(err, "retry-after-ms");
+  if (ms !== null && !Number.isNaN(parseFloat(ms))) fromHeader = parseFloat(ms);
+  const after = headerOf(err, "retry-after");
+  if (fromHeader === undefined && after !== null) {
+    const seconds = parseFloat(after);
+    fromHeader = Number.isNaN(seconds) ? Date.parse(after) - nowMs : seconds * 1000;
+    if (Number.isNaN(fromHeader)) fromHeader = undefined;
+  }
+  if (fromHeader !== undefined) {
+    if (fromHeader > options.maxDelayMs) return null;
+    return Math.max(0, fromHeader);
+  }
+  const backoff = Math.min(options.baseDelayMs * 2 ** (retryNumber - 1), options.maxDelayMs);
+  return backoff * (1 - Math.random() * 0.25);
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * 差分 → 構造化 JSON 抽出のメイン関数。KB教訓3件をすべてこの関数の実行パスに内蔵する:
@@ -141,33 +220,70 @@ export async function analyzeDiff(
   // reserve() は予約時の期間バケットキーを保持する Reservation を返す。
   // finalize/release にこのハンドルを渡すことで、UTC日/月境界を跨いだ補正が
   // 必ず予約時のバケットに当たる (Codex review 2026-07-06 P2 on PR #39)。
-  const reservation = await deps.usageGuard.reserve(request.tenantId, estimatedTokens);
+  let reservation = await deps.usageGuard.reserve(request.tenantId, estimatedTokens);
   if (!reservation) {
     throw new AiUsageLimitExceededError(`Tenant ${request.tenantId} exceeded its monthly Claude usage budget`);
   }
 
   const model = deps.model ?? resolveClaudeModel();
+  const retry = { ...DEFAULT_ANALYZE_RETRY, ...deps.retry };
+  const maxAttempts = Math.max(1, Math.floor(retry.maxAttempts));
+  const sleep = deps.sleep ?? defaultSleep;
 
+  // 1回の予約で上流へ送るのは1回だけ (PR #73)。失敗したらその1回の結果で精算し、
+  // 呼び直すときは予約を取り直す。
   let response: ClaudeMessageResponse;
-  try {
-    response = await deps.client.messages.create({
-      model,
-      max_tokens: 2048,
-      // 抽出タスクなので低コストの effort で十分。
-      output_config: { effort: "low", format: { type: "json_schema", schema: SUBSIDY_OUTPUT_JSON_SCHEMA } },
-      // system prompt は全呼び出しで不変 → cache_control でキャッシュしコストを抑える。
-      system: [{ type: "text", text: SYSTEM_INSTRUCTIONS, cache_control: { type: "ephemeral" } }],
-      messages: [{ role: "user", content: buildUserPrompt(request) }],
-    });
-  } catch (err) {
-    await settleOnFailure(deps.usageGuard, reservation, err);
-    await recordAiFailure(
-      deps.alertSink,
-      deps.failureTracker,
-      { pipeline: PIPELINE_NAME, reason: "call_error", detail: err instanceof Error ? err.message : String(err) },
-      now(),
-    );
-    throw err;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      response = await deps.client.messages.create({
+        model,
+        max_tokens: 2048,
+        // 抽出タスクなので低コストの effort で十分。
+        output_config: { effort: "low", format: { type: "json_schema", schema: SUBSIDY_OUTPUT_JSON_SCHEMA } },
+        // system prompt は全呼び出しで不変 → cache_control でキャッシュしコストを抑える。
+        system: [{ type: "text", text: SYSTEM_INSTRUCTIONS, cache_control: { type: "ephemeral" } }],
+        messages: [{ role: "user", content: buildUserPrompt(request) }],
+      });
+      break;
+    } catch (err) {
+      const outcome = await settleOnFailure(deps.usageGuard, reservation, err);
+      if (outcome === "release_failed" || outcome === "finalize_failed") {
+        // 精算を台帳に書けなかった。黙っていると台帳のずれに気づけない (PR #73 の Codex P2)。
+        await recordAiFailure(
+          deps.alertSink,
+          deps.failureTracker,
+          { pipeline: PIPELINE_NAME, reason: "usage_settle_error", detail: outcome },
+          now(),
+        );
+      }
+
+      let next: Awaited<ReturnType<TenantUsageGuard["reserve"]>> = null;
+      if (attempt < maxAttempts && isRetryableCallError(err)) {
+        const wait = retryDelayMs(err, attempt, retry);
+        if (wait !== null) {
+          await sleep(wait);
+          // 取り直しの予約が上限で断られたら、呼び直さずに上流のエラーを返す。
+          // 予約の失敗 (DB の障害) も同じく呼び直しを止める。
+          next = await deps.usageGuard.reserve(request.tenantId, estimatedTokens).catch(() => null);
+        }
+      }
+      if (next) {
+        reservation = next;
+        continue;
+      }
+
+      await recordAiFailure(
+        deps.alertSink,
+        deps.failureTracker,
+        {
+          pipeline: PIPELINE_NAME,
+          reason: "call_error",
+          detail: `${err instanceof Error ? err.message : String(err)} (attempts: ${attempt})`,
+        },
+        now(),
+      );
+      throw err;
+    }
   }
 
   // 呼び出し自体は成功した（トークンは実際に消費された）ので、パース結果に関わらず先に確定させる。

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { firestoreUsageStore, usageDocId, type FirestoreLikeDb } from "../adapters/firestore";
 import { InMemoryAlertSink } from "../core/alerts";
+import { ReservationAlreadySettledError } from "../core/reservation";
 
 /**
  * 実 firebase-admin を使わず、runTransaction/collection/doc/get/set の
@@ -145,5 +146,48 @@ describe("usageDocId — 固定長ドキュメントID (Codex review 2026-07-06 
 
   it("異なるテナントIDは異なるキーになる(スコープ分離)", () => {
     expect(usageDocId("tenant-a", "2026-07")).not.toBe(usageDocId("tenant-b", "2026-07"));
+  });
+});
+
+type FakeFirestore = ReturnType<typeof createFakeFirestore>;
+/** tenant-a の 2026-07 の月次の使用量。 */
+function usedFor(db: FakeFirestore): number {
+  return (db.readDoc(`llm_usage_monthly/${usageDocId("tenant-a", "2026-07")}`)?.tokensUsed as number) ?? 0;
+}
+/** 次のトランザクションだけ失敗させる。 */
+function failNextWrite(db: FakeFirestore): void {
+  const original = db.runTransaction.bind(db);
+  let failed = false;
+  db.runTransaction = (async (fn: never) => {
+    if (!failed) {
+      failed = true;
+      throw new Error("db down");
+    }
+    return original(fn);
+  }) as typeof db.runTransaction;
+}
+
+// 同じ予約を二度精算すると、ほかの予約の使用量まで減らせていた（PR #73 の Codex P2）
+describe("同じ予約の二重精算", () => {
+  it("release を二度呼んでも、ほかの予約分は減らない", async () => {
+    const db = createFakeFirestore();
+    const store = firestoreUsageStore(db, { dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    const other = await store.reserve("tenant-a", 5000);
+    const mine = await store.reserve("tenant-a", 5000);
+    expect(other).not.toBeNull();
+    await store.release(mine!);
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    // 2回目の release で減っていれば 0 になる
+    expect(usedFor(db)).toBe(5000);
+  });
+
+  it("書き込みに失敗した精算は、もう一度呼べる", async () => {
+    const db = createFakeFirestore();
+    const store = firestoreUsageStore(db, { dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    const mine = await store.reserve("tenant-a", 5000);
+    failNextWrite(db);
+    await expect(store.release(mine!)).rejects.toThrow();
+    await store.release(mine!);
+    expect(usedFor(db)).toBe(0);
   });
 });

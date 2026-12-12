@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { supabaseUsageStore, type SupabaseRpcClient } from "../adapters/supabase";
 import { InMemoryAlertSink } from "../core/alerts";
+import { ReservationAlreadySettledError } from "../core/reservation";
 
 /**
  * 実 Supabase / Postgres には一切接続しない。
@@ -149,5 +150,48 @@ describe("supabaseUsageStore — ai-business-navigator reserve_api_usage 移植�
     };
     const store = supabaseUsageStore(client, { provider: "claude" });
     await expect(store.reserve("tenant-a", 100)).rejects.toThrow(/connection refused/);
+  });
+});
+
+type FakeSupabase = ReturnType<typeof createFakeSupabase>;
+/** tenant-a の 2026-07 の月次の使用量。 */
+function usedFor(db: FakeSupabase): number {
+  return db.readBucket("monthly", "tenant-a:anthropic:2026-07-01");
+}
+/** 次の adjust_llm_usage だけ DB の失敗を返す。 */
+function failNextWrite(db: FakeSupabase): void {
+  const original = db.rpc.bind(db);
+  let failed = false;
+  db.rpc = (async (fn: string, params: Record<string, unknown>) => {
+    if (fn === "adjust_llm_usage" && !failed) {
+      failed = true;
+      return { data: null, error: { message: "db down" } };
+    }
+    return original(fn, params);
+  }) as typeof db.rpc;
+}
+
+// 同じ予約を二度精算すると、ほかの予約の使用量まで減らせていた（PR #73 の Codex P2）
+describe("同じ予約の二重精算", () => {
+  it("release を二度呼んでも、ほかの予約分は減らない", async () => {
+    const db = createFakeSupabase();
+    const store = supabaseUsageStore(db, { provider: "anthropic", dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    const other = await store.reserve("tenant-a", 5000);
+    const mine = await store.reserve("tenant-a", 5000);
+    expect(other).not.toBeNull();
+    await store.release(mine!);
+    await expect(store.release(mine!)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    // 2回目の release で減っていれば 0 になる
+    expect(usedFor(db)).toBe(5000);
+  });
+
+  it("書き込みに失敗した精算は、もう一度呼べる", async () => {
+    const db = createFakeSupabase();
+    const store = supabaseUsageStore(db, { provider: "anthropic", dailyTokenLimit: 100_000, monthlyTokenLimit: 1_000_000, now: () => new Date("2026-07-06T12:00:00Z") });
+    const mine = await store.reserve("tenant-a", 5000);
+    failNextWrite(db);
+    await expect(store.release(mine!)).rejects.toThrow();
+    await store.release(mine!);
+    expect(usedFor(db)).toBe(0);
   });
 });
