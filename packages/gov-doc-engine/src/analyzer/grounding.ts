@@ -38,7 +38,9 @@ const SP = "[ ]";
 // 単位のあとの空白をまたいで数字を続けるのは、その数字にさらに単位が付くとき
 // ("1億 2000万") だけ。"100万 200件" の 200 は別の数値として扱う (#75 の Codex P2)。
 // 繰り返しの境界に必ず単位が入るので、数字列が複数 NUM に分割されない (線形)。
-const AMOUNT = String.raw`(?:${NUM})?(?:${SP}*${UNIT_CLASS}(?:${NUM}|${SP}+${NUM}(?=${SP}*${UNIT_CLASS}))?)+`;
+// 先頭の先読みで、数字か単位から始まる位置だけを試す。空白の各位置から SP* を
+// 試し直すと、長い空白列で照合時間が空白の数の2乗に増えるため (#75 の追加の Codex P2)。
+const AMOUNT = String.raw`(?=[\d億万萬千百十])(?:${NUM})?(?:${SP}*${UNIT_CLASS}(?:${NUM}|${SP}+${NUM}(?=${SP}*${UNIT_CLASS}))?)+`;
 
 const NUM_RE = new RegExp(NUM, "g");
 const COMPOUND_RE = new RegExp(AMOUNT, "g");
@@ -47,17 +49,19 @@ const RANGE_RE = new RegExp(String.raw`(${NUM})(\s*[〜~]\s*)(${AMOUNT})`, "g");
 
 // 除外規則 (数値抽出の前に本文から消す)。消すのは「暦の日付」と
 // 「条・項・号・章・節・款・表の番号」だけ。期間・件数・率は残す。
+// 先頭が省略できる式には先読みを付け、空白の各位置から \s* を試し直さない
+// (長い空白列で照合時間が空白の数の2乗に増えるのを防ぐ)。
 const DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
 const EXCLUDE_RES: RegExp[] = [
-  new RegExp(String.raw`(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
   new RegExp(String.raw`\d+\s*月\s*\d+\s*日`, "g"),
   new RegExp(String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`, "g"),
-  new RegExp(String.raw`(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR, "g"),
   new RegExp(String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`, "g"),
   new RegExp(String.raw`\d{4}\s*年度?` + DUR, "g"),
   new RegExp(String.raw`\d+\s*年度`, "g"),
   new RegExp(String.raw`\d{1,2}\s*月` + DUR, "g"),
-  new RegExp(String.raw`第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
+  new RegExp(String.raw`(?=[第\d])第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
   new RegExp(String.raw`第\s*\d+\s*表`, "g"),
   new RegExp(String.raw`(?:別表|附則)\s*第?\s*\d+`, "g"),
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),

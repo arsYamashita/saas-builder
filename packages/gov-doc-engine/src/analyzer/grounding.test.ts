@@ -173,6 +173,16 @@ describe("findUnsourcedFields — P1 ReDoS 耐性", () => {
     findUnsourcedFields(extraction({ max: 1 }), malicious);
     expect(performance.now() - start).toBeLessThan(1000);
   });
+  it.each([
+    ["単位のあとの長い空白", "1億" + " ".repeat(30_000) + "2円"],
+    ["数字のあとの長い空白", "1" + " ".repeat(30_000) + "円"],
+    ["文字のあいだの長い空白", "a" + " ".repeat(30_000) + "x"],
+  ])("%sでも空白の数に比例する時間で終わる", (_label, body) => {
+    const start = performance.now();
+    findUnsourcedFields(extraction({ max: 1 }), body);
+    expect(performance.now() - start).toBeLessThan(300);
+  });
+
   it("単位のあとの空白と単位の無い長い数字が続いても短時間で終わる", () => {
     // 単位のあとの先読み (数字のあとに単位が続くか) が失敗し続ける入力
     const malicious = ("1万 " + "9".repeat(40) + " ").repeat(200) + "1万 1万 ".repeat(200);
