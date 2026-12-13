@@ -52,19 +52,25 @@ const RANGE_RE = new RegExp(String.raw`(${NUM})(${SP}*[〜~]${SP}*)(${AMOUNT})`,
 // 「条・項・号・章・節・款・表の番号」だけ。期間・件数・率は残す。
 // 先頭が省略できる式には先読みを付け、空白の各位置から \s* を試し直さない
 // (長い空白列で照合時間が空白の数の2乗に増えるのを防ぐ)。
+// 長さの決まらない数字 (\d+) で始まる式には (?<!\d) を付け、数字の並びの先頭からだけ
+// 照合を始める。並びの途中の各位置から始めると、そのたびに並びの終わりまで読むので、
+// 長い数字の並びで照合の時間が桁数の2乗に増える (#86 の Codex 2周目の P2)。
+// 途中から始まる一致があれば、先頭から始まる一致も同じ終わりで成り立つので、消す範囲は
+// 変わらない。省略できる語を2つの \s* ではさむ形 (\s*第?\s*) は、空白の列の分け方を
+// 試し直すので、語とそのあとの空白をまとめて省略できる形 ((?:第\s*)?) にする。
 const DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
 const EXCLUDE_RES: RegExp[] = [
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
-  new RegExp(String.raw`\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月\s*\d+\s*日`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*月\s*\d+\s*日`, "g"),
   new RegExp(String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`, "g"),
-  new RegExp(String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR, "g"),
+  new RegExp(String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月` + DUR, "g"),
   new RegExp(String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`, "g"),
   new RegExp(String.raw`\d{4}\s*年度?` + DUR, "g"),
-  new RegExp(String.raw`\d+\s*年度`, "g"),
+  new RegExp(String.raw`(?<!\d)\d+\s*年度`, "g"),
   new RegExp(String.raw`\d{1,2}\s*月` + DUR, "g"),
-  new RegExp(String.raw`(?=[第\d])第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
+  new RegExp(String.raw`(?=[第\d])(?:第\s*)?(?<!\d)\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`, "g"),
   new RegExp(String.raw`第\s*\d+\s*表`, "g"),
-  new RegExp(String.raw`(?:別表|附則)\s*第?\s*\d+`, "g"),
+  new RegExp(String.raw`(?:別表|附則)\s*(?:第\s*)?\d+`, "g"),
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),
   new RegExp(String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`, "g"),
 ];
@@ -264,4 +270,12 @@ export function findUnsourcedFields(extraction: SubsidyExtraction, currentText: 
   if (date != null && !isDateGrounded(date, bodyDates)) out.push("applicationDeadline.date");
 
   return out;
+}
+
+/**
+ * 試験用。除外の式の複製を返す (本番のコードからは使わない)。本番の式そのものを
+ * 渡すと、試験の exec や test が lastIndex を動かし、本番の照合に影響しうるため。
+ */
+export function exclusionPatternsForTest(): RegExp[] {
+  return EXCLUDE_RES.map((rx) => new RegExp(rx.source, rx.flags));
 }
