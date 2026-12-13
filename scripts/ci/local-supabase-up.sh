@@ -17,6 +17,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+# 手元のシェルに残った接続設定で、起動したローカル DB ではない所へ書き込まないようにする。
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGSERVICE PGSERVICEFILE PGPASSFILE PGOPTIONS PGSSLMODE
+
 TEST_USER_EMAIL="${TEST_USER_EMAIL:-test-e2e@example.com}"
 TEST_USER_PASSWORD="${TEST_USER_PASSWORD:-TestPassword123}"
 
@@ -44,18 +47,18 @@ case "$DB_URL" in
 esac
 
 echo "== migrations を適用 =="
-for f in $(ls supabase/migrations/*.sql | LC_ALL=C sort); do
+while IFS= read -r f; do
   echo "apply: $f"
   if ! out=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1); then
     echo "$out" | tail -10 >&2
     exit 1
   fi
-done
+done < <(printf '%s\n' supabase/migrations/*.sql | LC_ALL=C sort)
 
 echo "== テストユーザーを作成 =="
 BODY=$(mktemp)
 BODY_JSON=$(jq -n --arg e "$TEST_USER_EMAIL" --arg p "$TEST_USER_PASSWORD" '{email:$e,password:$p,email_confirm:true}')
-HTTP=$(curl -s -o "$BODY" -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
+HTTP=$(curl -sS -o "$BODY" -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
   -H "apikey: $SERVICE_ROLE_KEY" -H "Authorization: Bearer $SERVICE_ROLE_KEY" \
   -H 'Content-Type: application/json' \
   -d "$BODY_JSON")
@@ -104,6 +107,7 @@ else
     printf 'SUPABASE_SERVICE_ROLE_KEY=%q\n' "$SERVICE_ROLE_KEY"
     printf 'TEST_USER_EMAIL=%q\n' "$TEST_USER_EMAIL"
     printf 'TEST_USER_PASSWORD=%q\n' "$TEST_USER_PASSWORD"
+    echo 'NEXT_PUBLIC_APP_URL=http://localhost:3000'
   } > .env.local-supabase
   echo "接続情報を .env.local-supabase に書き出した（git 管理外）"
 fi

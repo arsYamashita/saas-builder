@@ -189,8 +189,8 @@ jobs:
       - uses: supabase/setup-cli@v1
         with:
           version: 2.75.0
-      - name: Install psql
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Install psql and jq
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client jq
       - name: Start local Supabase, apply migrations, create test user
         run: bash scripts/ci/local-supabase-up.sh
       # webkit is required since playwright.config.ts gained the webkit /

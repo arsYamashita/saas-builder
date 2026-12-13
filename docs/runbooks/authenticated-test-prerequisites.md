@@ -33,7 +33,7 @@ npm run test:e2e:auth      # logged-in のみ
 npm run test:cleanup
 ```
 
-**期待結果**: 44 passed, 0 skipped, 0 failed
+**期待結果**: 全件 passed, 0 skipped, 0 failed（件数はテストの追加で増える。2026-12-13 時点の setup + chromium + logged-in は 72 件）
 
 ### よくある失敗と対処
 
@@ -53,10 +53,11 @@ npm run test:cleanup
 
 ```bash
 # 1. DB・Auth・API だけ起動し、migrations を適用し、テストユーザーとテナントを作る
-bash scripts/ci/local-supabase-up.sh      # 接続情報は .env.local-supabase に出る（git 管理外）
+#    前提: Docker、supabase CLI、psql、jq。接続情報は .env.local-supabase に出る（git 管理外）
+bash scripts/ci/local-supabase-up.sh || exit 1
 
-# 2. 接続情報を読み込んでテスト
-set -a && . ./.env.local-supabase && set +a
+# 2. 接続情報を読み込めた場合だけテストする（NEXT_PUBLIC_APP_URL も同じファイルに入っている）
+set -a && . ./.env.local-supabase && set +a || exit 1
 # CI=1 を付けると、ポート 3000 で動いている開発サーバー（実 DB につながっているかもしれない物）を再利用せず、使用中なら失敗する
 CI=1 npx playwright test --project=setup --project=chromium --project=logged-in
 
