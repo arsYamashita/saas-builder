@@ -32,6 +32,10 @@ if $SB status >/dev/null 2>&1; then
   exit 1
 fi
 
+# 今回起動したスタックが途中で失敗したら止める（成功時はテストで使うので残す）。
+STARTED=1
+trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "${STARTED:-0}" = 1 ]; then $SB stop --no-backup >/dev/null 2>&1 || true; fi' EXIT
+
 $SB start -x studio,imgproxy,storage-api,realtime,inbucket,edge-runtime,logflare,vector,mailpit,postgres-meta,supavisor
 
 STATUS_ENV=$($SB status -o env)
