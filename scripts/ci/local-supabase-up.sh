@@ -49,7 +49,7 @@ esac
 echo "== migrations を適用 =="
 while IFS= read -r f; do
   echo "apply: $f"
-  if ! out=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1); then
+  if ! out=$(psql -X "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1); then
     echo "$out" | tail -10 >&2
     exit 1
   fi
@@ -58,7 +58,7 @@ done < <(printf '%s\n' supabase/migrations/*.sql | LC_ALL=C sort)
 echo "== テストユーザーを作成 =="
 BODY=$(mktemp)
 BODY_JSON=$(jq -n --arg e "$TEST_USER_EMAIL" --arg p "$TEST_USER_PASSWORD" '{email:$e,password:$p,email_confirm:true}')
-HTTP=$(curl -sS -o "$BODY" -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
+HTTP=$(curl -sS --noproxy '*' -o "$BODY" -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
   -H "apikey: $SERVICE_ROLE_KEY" -H "Authorization: Bearer $SERVICE_ROLE_KEY" \
   -H 'Content-Type: application/json' \
   -d "$BODY_JSON")
@@ -68,7 +68,7 @@ fi
 rm -f "$BODY"
 
 echo "== users / tenants / tenant_users を作成 =="
-psql "$DB_URL" -v ON_ERROR_STOP=1 -q -v email="$TEST_USER_EMAIL" <<'SQL'
+psql -X "$DB_URL" -v ON_ERROR_STOP=1 -q -v email="$TEST_USER_EMAIL" <<'SQL'
 -- DO ブロックの中では psql 変数が展開されないので、セッション設定を経由する
 SELECT set_config('e2e.email', :'email', false) \gset
 DO $$
@@ -77,7 +77,7 @@ DECLARE
   v_user_id uuid;
   v_tenant_id uuid;
 BEGIN
-  SELECT id INTO v_user_id FROM auth.users WHERE email = v_email;
+  SELECT id INTO v_user_id FROM auth.users WHERE lower(email) = lower(v_email);
   IF v_user_id IS NULL THEN
     RAISE EXCEPTION 'auth.users に % が見つかりません', v_email;
   END IF;

@@ -52,6 +52,9 @@ npm run test:cleanup
 実在の Supabase プロジェクトが無くても、Docker があれば認証済みテストを回せる。CI の Playwright ジョブも同じスクリプトを使う。
 
 ```bash
+# 0. 初回だけ: ブラウザを入れる
+npx playwright install chromium
+
 # 1. DB・Auth・API だけ起動し、migrations を適用し、テストユーザーとテナントを作る
 #    前提: Docker、supabase CLI、psql、jq。接続情報は .env.local-supabase に出る（git 管理外）
 bash scripts/ci/local-supabase-up.sh || exit 1
