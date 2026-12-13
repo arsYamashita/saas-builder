@@ -37,7 +37,8 @@ test.describe.serial("Content CRUD flow", () => {
 
   test("2. navigate to new content form", async ({ page }) => {
     await page.goto("/content");
-    await page.getByRole("link", { name: /新規コンテンツ/i }).click();
+    // 一覧が空だと見出し横とプレースホルダの2か所に同名のリンクが出るため first() で固定
+    await page.getByRole("link", { name: /新規コンテンツ/i }).first().click();
     await expect(page).toHaveURL(/\/content\/new/);
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
   });

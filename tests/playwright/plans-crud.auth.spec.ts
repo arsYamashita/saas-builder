@@ -36,7 +36,8 @@ test.describe.serial("Plans CRUD flow", () => {
 
   test("2. navigate to new plan form", async ({ page }) => {
     await page.goto("/plans");
-    await page.getByRole("link", { name: /新規プラン/i }).click();
+    // 一覧が空だと見出し横とプレースホルダの2か所に同名のリンクが出るため first() で固定
+    await page.getByRole("link", { name: /新規プラン/i }).first().click();
     await expect(page).toHaveURL(/\/plans\/new/);
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
   });

@@ -10,6 +10,8 @@
 
 - この ref を指す `.env` / GitHub Secrets（`NEXT_PUBLIC_SUPABASE_URL` 等）は無効。DB に触れる CI・E2E は再作成まで失敗する。
 
+- CI の Playwright スモーク試験は、ジョブ内で Docker 上のローカル Supabase を起動する構成にした（2026-12-13）。秘密情報は使わない。手順は `scripts/ci/local-supabase-up.sh`、手元で動かす方法は `docs/runbooks/authenticated-test-prerequisites.md` の「ローカル Supabase で動かす」に書いた。
+
 ## 再作成手順
 
 1. Supabase で新規プロジェクトを作成（Tokyo・Micro）
