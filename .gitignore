@@ -17,3 +17,4 @@ tests/playwright/.auth/
 
 # Supabase CLI local state (machine-local, changes on every `supabase` CLI run)
 supabase/.temp/
+.env.local-supabase

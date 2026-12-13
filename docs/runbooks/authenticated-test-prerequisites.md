@@ -47,6 +47,29 @@ npm run test:cleanup
 
 ---
 
+## ローカル Supabase で動かす（CI と同じ方法）
+
+実在の Supabase プロジェクトが無くても、Docker があれば認証済みテストを回せる。CI の Playwright ジョブも同じスクリプトを使う。
+
+```bash
+# 1. DB・Auth・API だけ起動し、migrations を適用し、テストユーザーとテナントを作る
+bash scripts/ci/local-supabase-up.sh      # 接続情報は .env.local-supabase に出る（git 管理外）
+
+# 2. 接続情報を読み込んでテスト
+set -a && . ./.env.local-supabase && set +a
+npx playwright test --project=setup --project=chromium --project=logged-in
+
+# 3. 後片付け
+supabase stop --no-backup
+```
+
+- 起動するのは `supabase/config.toml` で有効にした DB と Auth と API ゲートウェイだけ。Studio、Storage、Realtime などは起動しない。
+- migrations は CLI の履歴機能を使わず `psql` でファイル名順に流す。`0017` が 2 本あり、CLI は version の重複で止まるため。
+- テストユーザーは `test-e2e@example.com` / `TestPassword123`（環境変数で上書き可）。秘密ではなく、ローカル DB の中にしか存在しない。
+- 期待結果: setup + chromium + logged-in で 72 passed, 0 skipped。
+
+---
+
 ## テスト分類
 
 ### カテゴリ A: 認証のみ（テナント不要）— 6 テスト

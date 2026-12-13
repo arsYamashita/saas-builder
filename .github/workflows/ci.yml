@@ -168,16 +168,12 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [typecheck, unit-tests]
     # Supabase 本番プロジェクトは 2026-09-28 に退役済み（docs/ops/supabase_retired_2026-09-28.md）。
-    # スモーク試験は実 Supabase に触れない構成にする。URL とキーはこの場で決めたダミーで、
-    # 127.0.0.1:54321 は何も待ち受けていないため通信は即座に拒否される。
-    # TEST_USER_EMAIL / TEST_USER_PASSWORD は意図的に渡さない。渡さないと auth.setup.ts が
-    # ログインを飛ばし、*.auth.spec.ts は beforeEach の確認で自動的にスキップされる。
-    # ログイン済みの試験を回す場合は、新しい Supabase プロジェクトを用意して
-    # secrets の値を差し替え、この env を secrets 参照に戻す。
+    # スモーク試験は実 Supabase に触れない。ジョブの中で Docker 上にローカルの Supabase
+    # （DB・Auth・API ゲートウェイだけ）を起動し、migrations を流してテストユーザーを作る。
+    # URL とキーは scripts/ci/local-supabase-up.sh が GITHUB_ENV に書き出す。
+    # TEST_USER_EMAIL / TEST_USER_PASSWORD は秘密ではない固定のテスト値で、
+    # このローカル DB にしか存在しない。GitHub Secrets は使わない。
     env:
-      NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
-      NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-dummy-anon-key
-      SUPABASE_SERVICE_ROLE_KEY: ci-dummy-service-role-key
       NEXT_PUBLIC_APP_URL: http://localhost:3000
     steps:
       - uses: actions/checkout@v4
@@ -190,6 +186,13 @@ jobs:
         run: |
           node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.75.0
+      - name: Install psql
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Start local Supabase, apply migrations, create test user
+        run: bash scripts/ci/local-supabase-up.sh
       # webkit is required since playwright.config.ts gained the webkit /
       # logged-in-webkit projects (m5/webkit-e2e) — `npx playwright test`
       # selects them, so a chromium-only install would fail on a fresh

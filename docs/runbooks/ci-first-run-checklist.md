@@ -63,7 +63,8 @@ gh run view <run-id> --log-failed
 
 | Secrets 状態 | 期待結果 |
 |---|---|
-| Supabase 3 つ + TEST_USER_* 2 つ全設定 | **44 passed** (setup 1 + chromium 18 + logged-in 25) |
+| 現行（ジョブ内のローカル Supabase、Secrets 不要） | setup + chromium + logged-in で **72 passed, 0 skipped**（webkit 2 レーン分が加わる） |
+| 参考: 実 Supabase + TEST_USER_* 全設定 | **44 passed** (setup 1 + chromium 18 + logged-in 25) |
 | Supabase 3 つのみ（TEST_USER_* なし） | **19 passed**, 25 skipped (chromium 18 + setup 1 のみ実行) |
 | Supabase secrets なし | **playwright ジョブ全体が fail**（Next.js 起動不可） |
 

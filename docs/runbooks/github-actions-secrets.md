@@ -2,6 +2,11 @@
 
 CI パイプライン（`.github/workflows/ci.yml`）を安定稼働させるために必要な Secrets の一覧と設定方法。
 
+> 2026-12-13 の変更: Playwright スモーク試験は、ジョブの中で Docker 上にローカルの Supabase を起動して動かす。
+> `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY` / `TEST_USER_EMAIL` / `TEST_USER_PASSWORD` は
+> `scripts/ci/local-supabase-up.sh` が `GITHUB_ENV` に書くので、Secrets は不要になった。
+> 下の表は、実在の Supabase プロジェクトにつなぐ構成へ戻す場合の参考として残す。
+
 ---
 
 ## 必要な Secrets 一覧
@@ -165,7 +170,7 @@ Supabase 接続情報（`.env.local`）が必要。
 
 - **typecheck**: Secrets 不要（型チェックのみ）
 - **unit-tests**: Secrets 不要（モックベース）
-- **playwright**: Supabase secrets **必須**、TEST_USER_* は推奨（なくても非認証テストは動作）
+- **playwright**: Secrets 不要（ローカル Supabase をジョブ内で起動し、テストユーザーも作る）
 
 ---
 
