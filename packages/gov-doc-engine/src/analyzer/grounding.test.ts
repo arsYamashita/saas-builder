@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { findUnsourcedFields } from "./grounding";
+import { exclusionPatternsForTest, findUnsourcedFields } from "./grounding";
 import type { SubsidyExtraction } from "./schema";
 
 function extraction(overrides: {
@@ -315,5 +315,149 @@ describe("findUnsourcedFields — 今まで通っていた金額の書き方を�
     ["空白入りの範囲", "補助額は 5 〜 450 万円", 50_000, 4_500_000],
   ])("%s「%s」は下限 %i と上限 %i の両方が一致する", (_label, body, min, max) => {
     expect(findUnsourcedFields(extraction({ min, max }), body)).toEqual([]);
+  });
+});
+
+// 長い数字の並びで、除外の式 (和暦の日付、年月、月日、年度、条の番号) の照合が桁数の
+// 2乗の時間になっていた (1万6000桁で約3秒、#86 の Codex 2周目の P2)。式が数字の並びの
+// 途中の各位置から照合を始め、そのたびに並びの終わりまで読んでいたため。
+// 時間は測らず、照合を始められる位置の数で確かめる。
+describe("findUnsourcedFields — 長い数字の並びで除外の照合が桁数に比例する", () => {
+  /** s のどの位置から rx の照合が成り立つか (sticky にして各位置で試す)。 */
+  function matchStarts(rx: RegExp, s: string): number[] {
+    const sticky = new RegExp(rx.source, rx.flags.replace("g", "") + "y");
+    const starts: number[] = [];
+    for (let i = 0; i < s.length; i++) {
+      sticky.lastIndex = i;
+      if (sticky.test(s)) starts.push(i);
+    }
+    return starts;
+  }
+
+  // 番号は除外の式の並び順 (0 から)。年月日の本文には月日の式も当たるので、
+  // 当たる式を拾うのではなく、確かめる式を名指しする。
+  it.each([
+    ["和暦の日付", 0, (n: number) => "令和" + "1".repeat(n) + "年4月5日"],
+    ["年月日", 0, (n: number) => "1".repeat(n) + "年4月5日"],
+    ["月日", 1, (n: number) => "1".repeat(n) + "月5日"],
+    ["年月", 3, (n: number) => "1".repeat(n) + "年4月"],
+    ["年度", 6, (n: number) => "1".repeat(n) + "年度"],
+    ["条の番号", 8, (n: number) => "1".repeat(n) + "条"],
+    ["第何条", 8, (n: number) => "第" + "1".repeat(n) + "条"],
+  ])("%s: 数字の並びの途中からは照合を始めない", (_label, index, body) => {
+    const rx = exclusionPatternsForTest()[index];
+    // 桁数を倍、4倍にしても、照合を始められる位置は変わらない (並びの先頭と、
+    // 元号や「第」の位置だけ)。直す前は、並びの途中の全ての位置から始められた。
+    const starts = [20, 40, 80].map((n) => matchStarts(rx, body(n)));
+    expect(starts[0].length, rx.source).toBeGreaterThan(0);
+    expect(starts[0].length, rx.source).toBeLessThanOrEqual(2);
+    expect(starts, rx.source).toEqual([starts[0], starts[0], starts[0]]);
+  });
+
+  it("省略できる語をはさんだ2つの空白 (\\s*X?\\s*) が除外の式に無い", () => {
+    // 同じ空白の列の分け方を試し直し、長い空白で照合の時間が2乗になる形
+    for (const rx of exclusionPatternsForTest()) {
+      expect(rx.source, rx.source).not.toMatch(/\\s\*[^\\()|]{1,2}\?\\s\*/);
+    }
+  });
+
+  it.each([
+    ["長い数字のあとの年度", "1".repeat(3000) + "年度 上限100万円"],
+    ["長い数字のあとの条", "第" + "1".repeat(3000) + "条 上限100万円"],
+    ["長い数字のあとの年月日", "1".repeat(3000) + "年4月5日 上限100万円"],
+  ])("%s: 除外のあとも金額の照合は変わらない", (_label, body) => {
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 2_000_000 }), body)).toEqual(["amount.max"]);
+  });
+});
+
+// 除外の式を直す前と後で、本文から消す範囲が変わらないことを確かめる。
+// 直す前の式をここに写し、同じ順に当てた結果の文字列を比べる。
+describe("findUnsourcedFields — 除外の式を直す前と同じ範囲を消す", () => {
+  const DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
+  const BEFORE = [
+    String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月\s*\d+\s*日`,
+    String.raw`\d+\s*月\s*\d+\s*日`,
+    String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`,
+    String.raw`(?=[令平昭西\d])(?:令和|平成|昭和|西暦)?\s*\d+\s*年\s*\d+\s*月` + DUR,
+    String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`,
+    String.raw`\d{4}\s*年度?` + DUR,
+    String.raw`\d+\s*年度`,
+    String.raw`\d{1,2}\s*月` + DUR,
+    String.raw`(?=[第\d])第?\s*\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`,
+    String.raw`第\s*\d+\s*表`,
+    String.raw`(?:別表|附則)\s*第?\s*\d+`,
+    String.raw`§\s*\d+(?:\.\d+)*`,
+    String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`,
+  ].map((s) => new RegExp(s, "g"));
+
+  const strip = (rxs: RegExp[], s: string) => rxs.reduce((t, rx) => t.replace(rx, " "), s);
+
+  it("式の数と順番は直す前と同じ", () => {
+    expect(exclusionPatternsForTest().length).toBe(BEFORE.length);
+  });
+
+  it("短い部品を並べた5万通りの本文で、消したあとの文字列が直す前と同じ", () => {
+    const parts = [
+      "1", "12", "2026", "0", "05", " ", "  ", "\n", "\t", "年", "月", "日", "度", "年度", "間",
+      "以内", "令和", "平成", "西暦", "第", "条", "項", "の", "表", "別表", "附則", "§", ".", ",",
+      "万", "億", "円", "〜", "-", "/", "上限", "A",
+    ];
+    // 再現できるように種を固定した擬似乱数 (32ビットの整数で計算する mulberry32)
+    let seed = 20261213;
+    const rand = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+    const after = exclusionPatternsForTest();
+    const seen = new Set<string>();
+    for (let c = 0; c < 50_000; c++) {
+      const len = 1 + rand(12);
+      let s = "";
+      for (let k = 0; k < len; k++) s += parts[rand(parts.length)];
+      seen.add(s);
+      expect(strip(after, s), JSON.stringify(s)).toBe(strip(BEFORE, s));
+    }
+    // 同じ本文ばかりを試していないこと
+    expect(seen.size).toBeGreaterThan(40_000);
+  });
+
+  it.each([
+    "令和8年4月1日から上限100万円",
+    "第12条の2により上限100万円",
+    "別表 第3 上限100万円",
+    "附則第12条",
+    "123令和 8年4月1日",
+    "第 1 条 2026年度 12月31日",
+    "45 年度 6年 7月以内",
+    "第1年度\t2条",
+    "令和\n8年4月1日",
+    "12345678901234567890条の1の2の3",
+  ])("「%s」で消したあとの文字列が直す前と同じ", (s) => {
+    expect(strip(exclusionPatternsForTest(), s)).toBe(strip(BEFORE, s));
+  });
+
+  it("全角の数字は正規化したあとで、直す前と同じ範囲を消す", () => {
+    const s = "第１年度\t２条 令和８年４月１日".normalize("NFKC");
+    expect(strip(exclusionPatternsForTest(), s)).toBe(strip(BEFORE, s));
+    expect(findUnsourcedFields(extraction({ max: 2 }), "第１年度\t２条")).toEqual(["amount.max"]);
+  });
+});
+
+// #90 で金額の式を直したときに反例になった書き方。この PR は金額の式を変えないので、
+// main と同じ結果のままになる。
+describe("findUnsourcedFields — 金額の式は main のまま", () => {
+  it("「上限00000000000001,234万円」は今までどおり 1234万円として照合する", () => {
+    const body = "上限00000000000001,234万円";
+    expect(findUnsourcedFields(extraction({ max: 12_340_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 2_340_000 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("「利率1.5,200,500円」は今までどおり 200500 を拾い、500 は拾わない", () => {
+    const body = "利率1.5,200,500円";
+    expect(findUnsourcedFields(extraction({ max: 200_500 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ max: 500 }), body)).toEqual(["amount.max"]);
   });
 });
