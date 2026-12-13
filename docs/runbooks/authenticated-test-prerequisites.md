@@ -57,15 +57,17 @@ bash scripts/ci/local-supabase-up.sh      # 接続情報は .env.local-supabase 
 
 # 2. 接続情報を読み込んでテスト
 set -a && . ./.env.local-supabase && set +a
-npx playwright test --project=setup --project=chromium --project=logged-in
+# CI=1 を付けると、ポート 3000 で動いている開発サーバー（実 DB につながっているかもしれない物）を再利用せず、使用中なら失敗する
+CI=1 npx playwright test --project=setup --project=chromium --project=logged-in
 
 # 3. 後片付け
-supabase stop --no-backup
+supabase --workdir scripts/ci/supabase-local stop --no-backup
 ```
 
-- 起動するのは `supabase/config.toml` で有効にした DB と Auth と API ゲートウェイだけ。Studio、Storage、Realtime などは起動しない。
+- 設定は `scripts/ci/supabase-local/supabase/config.toml`（ルートの `supabase/` には置かない。`db push` の邪魔をしないため）。起動するのは有効にした DB と Auth と API ゲートウェイだけ。Studio、Storage、Realtime などは起動しない。
 - migrations は CLI の履歴機能を使わず `psql` でファイル名順に流す。`0017` が 2 本あり、CLI は version の重複で止まるため。
 - テストユーザーは `test-e2e@example.com` / `TestPassword123`（環境変数で上書き可）。秘密ではなく、ローカル DB の中にしか存在しない。
+- Docker は公開ポートを全インターフェースに開くことがある。信頼できないネットワークでは動かさない。
 - 期待結果: setup + chromium + logged-in で 72 passed, 0 skipped。
 
 ---

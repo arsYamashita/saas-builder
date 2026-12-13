@@ -9,8 +9,10 @@
 # 3. テスト用ユーザー、users 行、テナント、owner の所属を作る
 # 4. 接続情報を環境変数の形で出力する（GITHUB_ENV があればそこへ追記）
 #
+# 前提: Docker、supabase CLI、psql、jq。再実行する前に supabase stop --no-backup で止めておく。
 # 使い方: bash scripts/ci/local-supabase-up.sh
-# 停止:   supabase stop --no-backup
+# 停止:   supabase --workdir scripts/ci/supabase-local stop --no-backup
+# 注意:   Docker は公開ポートを全インターフェースに開くことがある。信頼できないネットワークでは動かさない。
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -18,24 +20,49 @@ cd "$(dirname "$0")/../.."
 TEST_USER_EMAIL="${TEST_USER_EMAIL:-test-e2e@example.com}"
 TEST_USER_PASSWORD="${TEST_USER_PASSWORD:-TestPassword123}"
 
-supabase start -x studio,imgproxy,storage-api,realtime,inbucket,edge-runtime,logflare,vector,mailpit,postgres-meta,supavisor
+SB_WORKDIR=scripts/ci/supabase-local
+SB="supabase --workdir $SB_WORKDIR"
 
-eval "$(supabase status -o env | grep -E '^(API_URL|ANON_KEY|SERVICE_ROLE_KEY|DB_URL)=')"
+# 前回のスタックが残っていると、初期化済みの DB に migration を再適用して止まる。
+if $SB status >/dev/null 2>&1; then
+  echo "ローカル Supabase がすでに起動している。次で止めてからやり直す: supabase --workdir $SB_WORKDIR stop --no-backup" >&2
+  exit 1
+fi
+
+$SB start -x studio,imgproxy,storage-api,realtime,inbucket,edge-runtime,logflare,vector,mailpit,postgres-meta,supavisor
+
+STATUS_ENV=$($SB status -o env)
+get() { printf '%s\n' "$STATUS_ENV" | sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p"; }
+API_URL=$(get API_URL); ANON_KEY=$(get ANON_KEY); SERVICE_ROLE_KEY=$(get SERVICE_ROLE_KEY); DB_URL=$(get DB_URL)
+for v in API_URL ANON_KEY SERVICE_ROLE_KEY DB_URL; do
+  [ -n "${!v}" ] || { echo "supabase status から $v を取得できない" >&2; exit 1; }
+done
+# 実在の DB に書き込まないよう、接続先がこのマシンの中であることを確かめる。
+case "$DB_URL" in
+  postgresql://*@127.0.0.1:*|postgresql://*@localhost:*) ;;
+  *) echo "DB_URL がローカルではない: $DB_URL" >&2; exit 1 ;;
+esac
 
 echo "== migrations を適用 =="
 for f in $(ls supabase/migrations/*.sql | LC_ALL=C sort); do
   echo "apply: $f"
-  psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null 2>&1 || { psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1 | tail -5 >&2; exit 1; }
+  if ! out=$(psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f" 2>&1); then
+    echo "$out" | tail -10 >&2
+    exit 1
+  fi
 done
 
 echo "== テストユーザーを作成 =="
-HTTP=$(curl -s -o /tmp/create-user.json -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
+BODY=$(mktemp)
+BODY_JSON=$(jq -n --arg e "$TEST_USER_EMAIL" --arg p "$TEST_USER_PASSWORD" '{email:$e,password:$p,email_confirm:true}')
+HTTP=$(curl -s -o "$BODY" -w '%{http_code}' -X POST "$API_URL/auth/v1/admin/users" \
   -H "apikey: $SERVICE_ROLE_KEY" -H "Authorization: Bearer $SERVICE_ROLE_KEY" \
   -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$TEST_USER_EMAIL\",\"password\":\"$TEST_USER_PASSWORD\",\"email_confirm\":true}")
+  -d "$BODY_JSON")
 if [ "$HTTP" != "200" ] && [ "$HTTP" != "201" ]; then
-  echo "ユーザー作成に失敗: HTTP $HTTP"; cat /tmp/create-user.json; exit 1
+  echo "ユーザー作成に失敗: HTTP $HTTP"; cat "$BODY"; rm -f "$BODY"; exit 1
 fi
+rm -f "$BODY"
 
 echo "== users / tenants / tenant_users を作成 =="
 psql "$DB_URL" -v ON_ERROR_STOP=1 -q -v email="$TEST_USER_EMAIL" <<'SQL'
@@ -71,6 +98,12 @@ TEST_USER_PASSWORD=$TEST_USER_PASSWORD"
 if [ -n "${GITHUB_ENV:-}" ]; then
   printf '%s\n' "$OUT" >> "$GITHUB_ENV"
 else
-  printf '%s\n' "$OUT" > .env.local-supabase
+  {
+    printf 'NEXT_PUBLIC_SUPABASE_URL=%q\n' "$API_URL"
+    printf 'NEXT_PUBLIC_SUPABASE_ANON_KEY=%q\n' "$ANON_KEY"
+    printf 'SUPABASE_SERVICE_ROLE_KEY=%q\n' "$SERVICE_ROLE_KEY"
+    printf 'TEST_USER_EMAIL=%q\n' "$TEST_USER_EMAIL"
+    printf 'TEST_USER_PASSWORD=%q\n' "$TEST_USER_PASSWORD"
+  } > .env.local-supabase
   echo "接続情報を .env.local-supabase に書き出した（git 管理外）"
 fi

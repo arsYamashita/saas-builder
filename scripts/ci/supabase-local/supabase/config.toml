@@ -1,3 +1,6 @@
+# スモーク試験専用のローカル Supabase 設定（scripts/ci/local-supabase-up.sh が --workdir で指す）。
+# ルートの supabase/ には config.toml を置かない。migrations は 0017 が 2 本あって CLI の履歴機能が
+# 止まるため、ここでは無効にし、スクリプトが psql で supabase/migrations を直接流す。
 # For detailed configuration reference documentation, visit:
 # https://supabase.com/docs/guides/local-development/cli/config
 # A string used to distinguish different Supabase projects on the same host. Defaults to the
