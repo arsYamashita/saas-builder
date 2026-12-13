@@ -334,23 +334,24 @@ describe("findUnsourcedFields — 長い数字の並びで除外の照合が桁�
     return starts;
   }
 
+  // 番号は除外の式の並び順 (0 から)。年月日の本文には月日の式も当たるので、
+  // 当たる式を拾うのではなく、確かめる式を名指しする。
   it.each([
-    ["和暦の日付", (n: number) => "令和" + "1".repeat(n) + "年4月5日"],
-    ["年月日", (n: number) => "1".repeat(n) + "年4月5日"],
-    ["月日", (n: number) => "1".repeat(n) + "月5日"],
-    ["年月", (n: number) => "1".repeat(n) + "年4月"],
-    ["年度", (n: number) => "1".repeat(n) + "年度"],
-    ["条の番号", (n: number) => "1".repeat(n) + "条"],
-    ["第何条", (n: number) => "第" + "1".repeat(n) + "条"],
-  ])("%s: 数字の並びの途中からは照合を始めない", (_label, body) => {
-    const rxs = exclusionPatternsForTest().filter((rx) => matchStarts(rx, body(20)).length > 0);
-    expect(rxs.length).toBeGreaterThan(0);
-    for (const rx of rxs) {
-      // 桁数を倍、4倍にしても、照合を始められる位置の数は変わらない。
-      // 直す前は、並びの途中の全ての位置から始められた (桁数に比例して増えた)。
-      const counts = [20, 40, 80].map((n) => matchStarts(rx, body(n)).length);
-      expect(counts, rx.source).toEqual([counts[0], counts[0], counts[0]]);
-    }
+    ["和暦の日付", 0, (n: number) => "令和" + "1".repeat(n) + "年4月5日"],
+    ["年月日", 0, (n: number) => "1".repeat(n) + "年4月5日"],
+    ["月日", 1, (n: number) => "1".repeat(n) + "月5日"],
+    ["年月", 3, (n: number) => "1".repeat(n) + "年4月"],
+    ["年度", 6, (n: number) => "1".repeat(n) + "年度"],
+    ["条の番号", 8, (n: number) => "1".repeat(n) + "条"],
+    ["第何条", 8, (n: number) => "第" + "1".repeat(n) + "条"],
+  ])("%s: 数字の並びの途中からは照合を始めない", (_label, index, body) => {
+    const rx = exclusionPatternsForTest()[index];
+    // 桁数を倍、4倍にしても、照合を始められる位置は変わらない (並びの先頭と、
+    // 元号や「第」の位置だけ)。直す前は、並びの途中の全ての位置から始められた。
+    const starts = [20, 40, 80].map((n) => matchStarts(rx, body(n)));
+    expect(starts[0].length, rx.source).toBeGreaterThan(0);
+    expect(starts[0].length, rx.source).toBeLessThanOrEqual(2);
+    expect(starts, rx.source).toEqual([starts[0], starts[0], starts[0]]);
   });
 
   it("省略できる語をはさんだ2つの空白 (\\s*X?\\s*) が除外の式に無い", () => {
@@ -402,19 +403,25 @@ describe("findUnsourcedFields — 除外の式を直す前と同じ範囲を消�
       "以内", "令和", "平成", "西暦", "第", "条", "項", "の", "表", "別表", "附則", "§", ".", ",",
       "万", "億", "円", "〜", "-", "/", "上限", "A",
     ];
-    // 再現できるように種を固定した擬似乱数
+    // 再現できるように種を固定した擬似乱数 (32ビットの整数で計算する mulberry32)
     let seed = 20261213;
     const rand = (n: number) => {
-      seed = (seed * 1103515245 + 12345) % 2147483648;
-      return seed % n;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
     };
     const after = exclusionPatternsForTest();
+    const seen = new Set<string>();
     for (let c = 0; c < 50_000; c++) {
       const len = 1 + rand(12);
       let s = "";
       for (let k = 0; k < len; k++) s += parts[rand(parts.length)];
+      seen.add(s);
       expect(strip(after, s), JSON.stringify(s)).toBe(strip(BEFORE, s));
     }
+    // 同じ本文ばかりを試していないこと
+    expect(seen.size).toBeGreaterThan(40_000);
   });
 
   it.each([
@@ -425,8 +432,17 @@ describe("findUnsourcedFields — 除外の式を直す前と同じ範囲を消�
     "123令和 8年4月1日",
     "第 1 条 2026年度 12月31日",
     "45 年度 6年 7月以内",
+    "第1年度\t2条",
+    "令和\n8年4月1日",
+    "12345678901234567890条の1の2の3",
   ])("「%s」で消したあとの文字列が直す前と同じ", (s) => {
     expect(strip(exclusionPatternsForTest(), s)).toBe(strip(BEFORE, s));
+  });
+
+  it("全角の数字は正規化したあとで、直す前と同じ範囲を消す", () => {
+    const s = "第１年度\t２条 令和８年４月１日".normalize("NFKC");
+    expect(strip(exclusionPatternsForTest(), s)).toBe(strip(BEFORE, s));
+    expect(findUnsourcedFields(extraction({ max: 2 }), "第１年度\t２条")).toEqual(["amount.max"]);
   });
 });
 
