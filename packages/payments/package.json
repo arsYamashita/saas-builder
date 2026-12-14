@@ -6,6 +6,6 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "dependencies": {
-    "stripe": "^16.0.0"
+    "stripe": "^23.3.0"
   }
 }
