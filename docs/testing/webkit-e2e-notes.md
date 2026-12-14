@@ -110,6 +110,18 @@ by reasoning about Safari's ITP docs in the abstract.
    but this combination (secure cookies + `next start` locally without TLS)
    hasn't been probed here; not in scope for this instruction.
 
+## hydration の前の入力が消える揺れ（2026-12-15）
+
+12月12日から14日に、関係のない PR と main で、webkit の3つの試験が揺れた。問い合わせフォームの送信（legal-pages.spec.ts）と、プランとコンテンツの作成（plans-crud.auth.spec.ts、content-crud.auth.spec.ts の「3. create」）である。
+
+落ちた実行の画面の記録では最初に入力した欄（お名前、プラン名、タイトル）だけが空で、ほかの欄は入っていた。問い合わせフォームはお名前が必須なので送信が止まり、成功の表示が出なかった。作成フォームの名前の欄には必須の指定が無く、空のまま送られて一覧へ移らなかったと見ている（送信の要求と応答は記録に残っていない）。
+
+`page.goto` は load まで待つが、開発用のサーバーでは load のあとも hydration が続くことがある。その間の入力は React の状態に入らず、hydration のあとの最初の再描画（次の欄の入力）で、状態の空文字に戻される。手元では JS の読み込みを遅らせて load の前に入力する一時の試験で、CI と同じ形（お名前だけ空）を3回とも再現した。
+
+試験は `helpers/hydration.ts` の `waitForHydration` で、最初に入力する欄を React が受け持つまで待ってから入力する。判定は React の内部の情報を使い、要素に付く fiber が確定済みの木に入っているかを見る（判定の中身は補助の説明に書いた）。ログインの準備（auth.setup.ts）にも入れた。
+
+アプリの側は変えていない。本番のビルドでは hydration が速く、手で入力する速さでは起きにくい。ただし、JS の読み込みが遅い端末で、hydration の前に入力した値が消えることはありうる。
+
 ## Safari MCP server (official WebKit MCP) — 30-minute evaluation
 
 Time-boxed per the instruction; see
