@@ -26,6 +26,9 @@ import type { SubsidyExtraction } from "./schema";
  * ReDoS 対策: 可変長の数字パターンを繰り返しの内側で入れ子にしない。数字の桁数は
  * 上限 13 桁 (通貨として十分) に固定し、金額表現の繰り返し境界には必ず単位を置く。
  * これにより純粋な数字列が複数トークンへ指数分割されない。
+ * 数字とカンマの並びが 40 文字を超える区間は、照合の前に金額の候補から外す
+ * (根拠なしに倒れる)。桁区切りの組の数に上限が無いため、長い並びでは照合の時間が
+ * 並びの長さの2乗に増えるのを防ぐ。詳しくは MAX_DIGIT_COMMA_RUN の説明を参照。
  */
 
 // 桁数を 13 に制限した数値 (ReDoS 回避。最大 ~10 兆で通貨として十分)。
@@ -74,6 +77,48 @@ const EXCLUDE_RES: RegExp[] = [
   new RegExp(String.raw`§\s*\d+(?:\.\d+)*`, "g"),
   new RegExp(String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`, "g"),
 ];
+
+// 長い数字とカンマの並びを、金額の候補から外す (#90 で残った P2)。
+// NUM の桁区切りの組 (?:,\d{3})* には上限が無いので、カンマ区切りの長い並びでは、
+// 金額と範囲の式が並びの途中の各位置から照合を始め、そのたびに並びの終わりまで読む。
+// 照合の時間が並びの長さの2乗に増える。式そのものは変えず、照合の前に、長すぎる並びを
+// 含む区間を、どの式にも使われない1文字に置き換える。
+//
+// 区間は、照合に使う式 (NUM、AMOUNT、RANGE_RE、EXCLUDE_RES) が読む文字だけが続く範囲で、
+// MATCH_CHAR に挙げた。どの式の一致も1つの区間の中に収まり、前後の読み (後読みの (?<!\d)、
+// 先読みの DUR) が見るのは区間の外の文字で、置き換えても変わらない。だから、長い並びを
+// 含まない区間の読み方は main と同じで、置き換えた区間から読めた数値だけが消える。
+// 消えた数値は根拠なしになる (止める側に倒れる)。式に文字を足したら MATCH_CHAR にも足す。
+// 空白と改行も区間に入る (除外の式が \s* で改行をまたぐため)。そのため、長い並びと空白や
+// 改行だけで隔てられた隣の行や表のセルの金額も、同じ区間として根拠なしになる。改行で区間を
+// 分けると、改行をまたぐ除外が効かなくなり、main では消えていた数値が残る (根拠ありが増える)
+// ので、分けない。
+//
+// 上限の 40 文字は、実在する金額の書き方が十分に収まる長さにした。カンマ区切りの1京円
+// 「10,000,000,000,000,000」が 22 文字、13 桁の数字に桁区切りを付けた兆の金額
+// 「9,999,999,999,999」が 17 文字。全角の数字は NFKC で半角にしてから数える。
+// 試験から上限を参照するために公開する。
+export const MAX_DIGIT_COMMA_RUN = 40;
+const MATCH_CHAR = String.raw`[\d\s,.\-/〜~億万萬千百十令和平成昭西暦年度月日第条項号章節款の表別附則§]`;
+const MATCH_SPAN_RE = new RegExp(`${MATCH_CHAR}+`, "g");
+const DIGIT_COMMA_RUN_RE = /[\d,]+/g;
+// どの式にも使われない文字 (U+FFFC)。区間を消して前後の文字が隣り合うと、先読みの
+// 「以内」などが新しく成り立つので、消さずにこの1文字を置く。
+const SPAN_PLACEHOLDER = "\uFFFC";
+
+function hasLongDigitCommaRun(span: string): boolean {
+  for (const m of span.matchAll(DIGIT_COMMA_RUN_RE)) {
+    if (m[0].length > MAX_DIGIT_COMMA_RUN) return true;
+  }
+  return false;
+}
+
+/** NFKC 済みの本文で、長い数字とカンマの並びを含む区間を1文字に置き換える。 */
+function dropLongDigitCommaSpans(normalized: string): string {
+  return normalized.replace(MATCH_SPAN_RE, (span) =>
+    hasLongDigitCommaRun(span) ? SPAN_PLACEHOLDER : span,
+  );
+}
 
 // インライン要素 (本文を割っているだけ) は境界に空白を入れずつなぎ直す。
 // それ以外 (ブロック要素・表のセル等) は境界に改行を入れ、別々の数値を混ぜない。
@@ -166,20 +211,34 @@ function shouldConvert(s: string): boolean {
  * "5〜450万" -> "50000〜4500000"、"1〜2百万" -> "1000000〜2000000"。
  * 下限が自前の単位を持つ場合 ("5万〜450万") はこの正規表現に当たらない。
  */
+const UNIT_CHARS = new Set([..."億万萬千百十"]);
+
+/**
+ * s の末尾に続く単位の文字の列を返す (無ければ空文字)。/[億万萬千百十]+$/ と同じ結果だが、
+ * 式で探すと単位の各位置から末尾まで読み直し、単位の多い本文で2乗の時間になるので、
+ * 末尾から1文字ずつ見る (#90 の後継の Codex 1周目の P2)。試験で式と同じ結果になるかを
+ * 確かめるために公開する。
+ */
+export function trailingUnits(s: string): string {
+  let i = s.length;
+  while (i > 0 && UNIT_CHARS.has(s[i - 1])) i--;
+  return s.slice(i);
+}
+
 function expandRanges(text: string): string {
   return text.replace(RANGE_RE, (m, a: string, sep: string, b: string) => {
     // 上限 b の末尾にある連続した単位列 (百万 / 千万 / 万 / 億 等) を共有単位とする。
-    const unitSuffix = b.match(/[億万萬千百十]+$/);
+    const unitSuffix = trailingUnits(b);
     if (!unitSuffix) return m;
-    const low = plain(kanjiToNumber(a + unitSuffix[0]));
+    const low = plain(kanjiToNumber(a + unitSuffix));
     const high = shouldConvert(b) ? plain(kanjiToNumber(b)) : b;
     return `${low}${sep}${high}`;
   });
 }
 
-/** 全角→半角 (NFKC) と 和数字の円換算。 */
+/** 全角→半角 (NFKC)、長い数字とカンマの並びを含む区間の除去、和数字の円換算。 */
 function normText(text: string): string {
-  const ranged = expandRanges(text.normalize("NFKC"));
+  const ranged = expandRanges(dropLongDigitCommaSpans(text.normalize("NFKC")));
   return ranged.replace(COMPOUND_RE, (m) => (shouldConvert(m) ? plain(kanjiToNumber(m)) : m));
 }
 
@@ -270,6 +329,21 @@ export function findUnsourcedFields(extraction: SubsidyExtraction, currentText: 
   if (date != null && !isDateGrounded(date, bodyDates)) out.push("applicationDeadline.date");
 
   return out;
+}
+
+/** 試験用。本文から照合に使う数値を、小さい順に返す (本番のコードからは使わない)。 */
+export function bodyNumbersForTest(text: string): number[] {
+  return [...extractNumbers(htmlToText(text))].sort((x, y) => x - y);
+}
+
+/** 試験用。長い並びを含む区間を置き換えたあとの本文を返す (本番のコードからは使わない)。 */
+export function droppedLongSpansForTest(text: string): string {
+  return dropLongDigitCommaSpans(text.normalize("NFKC"));
+}
+
+/** 試験用。区間に数える文字の式の複製を返す (本番のコードからは使わない)。 */
+export function matchCharForTest(): RegExp {
+  return new RegExp(`^${MATCH_CHAR}$`);
 }
 
 /**

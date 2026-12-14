@@ -1,5 +1,13 @@
 import { describe, it, expect } from "vitest";
-import { exclusionPatternsForTest, findUnsourcedFields } from "./grounding";
+import {
+  MAX_DIGIT_COMMA_RUN,
+  bodyNumbersForTest,
+  droppedLongSpansForTest,
+  exclusionPatternsForTest,
+  findUnsourcedFields,
+  matchCharForTest,
+  trailingUnits,
+} from "./grounding";
 import type { SubsidyExtraction } from "./schema";
 
 function extraction(overrides: {
@@ -459,5 +467,267 @@ describe("findUnsourcedFields — 金額の式は main のまま", () => {
     const body = "利率1.5,200,500円";
     expect(findUnsourcedFields(extraction({ max: 200_500 }), body)).toEqual([]);
     expect(findUnsourcedFields(extraction({ max: 500 }), body)).toEqual(["amount.max"]);
+  });
+});
+
+// 長い数字とカンマの並びを含む区間を、金額の候補から外す (#90 で残った P2)。
+// main の数値の読み方をここに写し、新しい実装と同じ本文に当てて比べる。
+describe("findUnsourcedFields — 長い数字とカンマの並びは金額の候補から外す", () => {
+  // ---- main (9b3b9d6) の読み方の写し。式も手順も変えない。 ----
+  const M_NUM = String.raw`\d{1,13}(?:,\d{3})*(?:\.\d{1,10})?`;
+  const M_UNIT = String.raw`[億万萬千百十]`;
+  const M_SP = "[ ]";
+  const M_AMOUNT = String.raw`(?=[\d億万萬千百十])(?:${M_NUM})?(?:${M_SP}*${M_UNIT}(?:${M_NUM}|${M_SP}+${M_NUM}(?=${M_SP}*${M_UNIT}))?)+`;
+  const M_NUM_RE = new RegExp(M_NUM, "g");
+  const M_COMPOUND_RE = new RegExp(M_AMOUNT, "g");
+  const M_RANGE_RE = new RegExp(String.raw`(${M_NUM})(${M_SP}*[〜~]${M_SP}*)(${M_AMOUNT})`, "g");
+  // main の除外の式 (#91 のあと)。変更する側の式を使うと、式が変わったときに期待値も
+  // いっしょに変わり、main との違いを見逃すので、文字のまま写す。
+  const M_DUR = String.raw`(?!間|以内|以上|未満|超|以下)`;
+  const M_EXCLUDE = [
+    String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月\s*\d+\s*日`,
+    String.raw`(?<!\d)\d+\s*月\s*\d+\s*日`,
+    String.raw`\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}`,
+    String.raw`(?=[令平昭西\d])(?:(?:令和|平成|昭和|西暦)\s*)?(?<!\d)\d+\s*年\s*\d+\s*月` + M_DUR,
+    String.raw`(?:令和|平成|昭和|西暦)\s*\d+\s*年度?`,
+    String.raw`\d{4}\s*年度?` + M_DUR,
+    String.raw`(?<!\d)\d+\s*年度`,
+    String.raw`\d{1,2}\s*月` + M_DUR,
+    String.raw`(?=[第\d])(?:第\s*)?(?<!\d)\d+\s*(?:条|項|号|章|節|款)(?:の\d+)*`,
+    String.raw`第\s*\d+\s*表`,
+    String.raw`(?:別表|附則)\s*(?:第\s*)?\d+`,
+    String.raw`§\s*\d+(?:\.\d+)*`,
+    String.raw`(?<![\d.])\d+(?:\.\d+){2,}(?!\d)`,
+  ].map((src) => new RegExp(src, "g"));
+  const M_BIG: Record<string, number> = { 億: 1e8, 万: 1e4, 萬: 1e4 };
+  const M_SMALL: Record<string, number> = { 千: 1000, 百: 100, 十: 10 };
+  function mKanji(raw: string): number {
+    const s = raw.replace(/[\s,]/g, "");
+    let total = 0;
+    let section = 0;
+    let current = 0;
+    let buf = "";
+    const flush = () => {
+      if (buf) {
+        current = Number(buf);
+        buf = "";
+      }
+    };
+    for (const ch of s) {
+      if (/[\d.]/.test(ch)) {
+        buf += ch;
+        continue;
+      }
+      flush();
+      if (ch in M_SMALL) {
+        if (current === 0) current = 1;
+        section += current * M_SMALL[ch];
+        current = 0;
+      } else if (ch in M_BIG) {
+        section += current;
+        total += section * M_BIG[ch];
+        section = 0;
+        current = 0;
+      }
+    }
+    flush();
+    return total + section + current;
+  }
+  const mShould = (s: string) => /[億万萬千百十]/.test(s) && (/\d/.test(s) || /[千百十]/.test(s));
+  function mainNumbers(text: string): number[] {
+    let t = text.normalize("NFKC").replace(M_RANGE_RE, (m, a: string, sep: string, b: string) => {
+      const unitSuffix = b.match(/[億万萬千百十]+$/);
+      if (!unitSuffix) return m;
+      const low = String(mKanji(a + unitSuffix[0]));
+      const high = mShould(b) ? String(mKanji(b)) : b;
+      return `${low}${sep}${high}`;
+    });
+    t = t.replace(M_COMPOUND_RE, (m) => (mShould(m) ? String(mKanji(m)) : m));
+    for (const rx of M_EXCLUDE) t = t.replace(rx, " ");
+    const out = new Set<number>();
+    for (const m of t.matchAll(M_NUM_RE)) {
+      const n = Number(m[0].replace(/,/g, ""));
+      if (Number.isFinite(n)) out.add(n);
+    }
+    return [...out].sort((x, y) => x - y);
+  }
+  // ---- 写しここまで ----
+
+  const longestRun = (s: string) =>
+    Math.max(0, ...[...s.normalize("NFKC").matchAll(/[\d,]+/g)].map((m) => m[0].length));
+
+  // 再現できるように種を固定した擬似乱数 (32ビットの整数で計算する mulberry32)
+  function makeRand(seed0: number) {
+    let seed = seed0;
+    return (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+    };
+  }
+  const PARTS = [
+    "1", "12", "5", "0", "00", "000", "2026", "1234567890123", ",", ",000", ",234", ".", ".5",
+    "1,234", "１２", "，", "．", "０", "万", "億", "千", "百", "十", "萬", "円", "〜", "～", "~",
+    " ", "  ", "\n", "\t", "　", "上限", "年", "月", "日", "年度", "第", "条", "の", "令和",
+    "以内", "-", "/", "§", "A", "件", "平成", "昭和", "西暦", "度", "項", "号", "章", "節", "款",
+    "表", "別表", "附則", "間", "以下",
+  ];
+
+  it("擬似乱数で作った10万個の本文のうち上限以内の物で、読める数値が main と同じ", () => {
+    const rand = makeRand(20261215);
+    const seen = new Set<string>();
+    let compared = 0;
+    for (let c = 0; c < 100_000; c++) {
+      const len = 1 + rand(14);
+      let s = "";
+      for (let k = 0; k < len; k++) s += PARTS[rand(PARTS.length)];
+      if (longestRun(s) > MAX_DIGIT_COMMA_RUN) continue;
+      seen.add(s);
+      compared++;
+      expect(bodyNumbersForTest(s), JSON.stringify(s)).toEqual(mainNumbers(s));
+    }
+    expect(compared).toBeGreaterThan(95_000);
+    expect(seen.size).toBeGreaterThan(80_000);
+  }, 60_000);
+
+  it("上限を超える2万通りの本文で、読める数値が main より増えない", () => {
+    const rand = makeRand(20261216);
+    const longParts = [",000", "0", "1,234", "５", "，０００", "9"];
+    for (let c = 0; c < 20_000; c++) {
+      let s = "";
+      const len = 1 + rand(8);
+      for (let k = 0; k < len; k++) s += PARTS[rand(PARTS.length)];
+      // 上限を少し超える長い並びを、本文のどこかに差し込む
+      let run = "1";
+      while (run.length <= MAX_DIGIT_COMMA_RUN) run += longParts[rand(longParts.length)];
+      const at = rand(s.length + 1);
+      s = s.slice(0, at) + run + s.slice(at);
+      for (let k = 0; k < len; k++) s += PARTS[rand(PARTS.length)];
+      expect(longestRun(s)).toBeGreaterThan(MAX_DIGIT_COMMA_RUN);
+      const main = new Set(mainNumbers(s));
+      for (const n of bodyNumbersForTest(s)) {
+        expect(main.has(n), `${JSON.stringify(s)} で ${n} が増えた`).toBe(true);
+      }
+    }
+  }, 60_000);
+
+  it("写した main の除外の式は、いまの式と同じ", () => {
+    expect(exclusionPatternsForTest().map((rx) => rx.source)).toEqual(M_EXCLUDE.map((rx) => rx.source));
+  });
+
+  it("末尾の単位の列は、main の式 /[億万萬千百十]+$/ と同じものを返す", () => {
+    const rand = makeRand(20261217);
+    const chars = [..."億万萬千百十12,.円 〜"];
+    for (let c = 0; c < 20_000; c++) {
+      let s = "";
+      const len = rand(10);
+      for (let k = 0; k < len; k++) s += chars[rand(chars.length)];
+      expect(trailingUnits(s), JSON.stringify(s)).toBe(s.match(/[億万萬千百十]+$/)?.[0] ?? "");
+    }
+    expect(trailingUnits("1〜" + "万".repeat(50_000) + "2")).toBe("");
+    expect(trailingUnits("2" + "万".repeat(3))).toBe("万万万");
+  });
+
+  it("インラインタグで割れた並びも、つなぎ直したあとの長さで数える", () => {
+    const short = "上限<span>1,000</span>,000円";
+    expect(bodyNumbersForTest(short)).toEqual(mainNumbers("上限1,000,000円"));
+    const long = "上限<span>1" + ",000".repeat(6) + "</span>" + ",000".repeat(6) + "円 上限100万円";
+    expect(bodyNumbersForTest(long)).toEqual([1_000_000]);
+    // ブロックの境界は改行になり、長さを数える並びをつながない
+    const cells = "<td>1" + ",000".repeat(6) + "</td><td>" + "2" + ",000".repeat(6) + "</td>";
+    expect(bodyNumbersForTest(cells)).toEqual([1e18, 2e18]);
+  });
+
+  it("長い並びと改行だけで隔てた隣のセルの金額は、同じ区間として根拠なしになる", () => {
+    // 改行で区間を分けないことの確かめ。分けると、改行をまたぐ除外が効かなくなる
+    const long = "1" + ",000".repeat(10);
+    const body = `<td>${long}</td><td>100万円</td>`;
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual(["amount.max"]);
+    // 間に区間の外の文字 (ここでは「円」) があれば、隣の金額は残る
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), `<td>${long}円</td><td>上限100万円</td>`)).toEqual([]);
+    // main では改行をまたいで「年」と「月」がつながり、800 を消していた。分けると 800 が残る
+    expect(mainNumbers("1".repeat(41) + "年\n800月")).not.toContain(800);
+    expect(bodyNumbersForTest("1".repeat(41) + "年\n800月")).not.toContain(800);
+  });
+
+  it("上限ちょうどの並びは今までどおり読み、1文字超えると区間ごと外す", () => {
+    const exact = "2000" + ",000".repeat(9); // 40文字
+    expect(exact.length).toBe(MAX_DIGIT_COMMA_RUN);
+    expect(bodyNumbersForTest(`上限${exact}円`)).toEqual(mainNumbers(`上限${exact}円`));
+    expect(bodyNumbersForTest(`上限${exact}円`).length).toBeGreaterThan(0);
+    const over = exact + "0";
+    expect(bodyNumbersForTest(`上限${over}円`)).toEqual([]);
+  });
+
+  it.each([
+    ["カンマ区切りの1京円", "上限10,000,000,000,000,000円", 1e16],
+    ["13桁の兆の金額", "上限9,999,999,999,999円", 9_999_999_999_999],
+    ["全角の桁区切り", "上限１０，０００，０００円", 10_000_000],
+    ["小数のある金額", "単価1,234,567.1234567890円", 1_234_567.123456789],
+    ["億と万の複合", "上限1億2,000万円", 120_000_000],
+  ])("%s「%s」は上限に収まり、今までどおり根拠ありになる", (_label, body, n) => {
+    expect(longestRun(body)).toBeLessThanOrEqual(MAX_DIGIT_COMMA_RUN);
+    expect(findUnsourcedFields(extraction({ max: n }), body)).toEqual([]);
+    expect(bodyNumbersForTest(body)).toEqual(mainNumbers(body));
+  });
+
+  it("長い並びの区間のそとの金額は、今までどおり根拠ありになる", () => {
+    const long = "1" + ",000".repeat(20);
+    const body = `${long} 円 第3条の5 上限100万円\n申請は令和8年4月1日まで`;
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual([]);
+    expect(findUnsourcedFields(extraction({ date: "2026-04-01" }), body)).toEqual([]);
+    // 区間の中の数値は根拠なしに倒れる。main では 1e60 として読めていた
+    expect(mainNumbers(body)).toContain(1e60);
+    expect(bodyNumbersForTest(body)).toEqual([1_000_000]);
+    expect(findUnsourcedFields(extraction({ max: 1e60 }), body)).toEqual(["amount.max"]);
+  });
+
+  it("区間を置き換えたあとの本文には、上限を超える並びが残らない", () => {
+    for (const n of [1_000, 4_000, 16_000]) {
+      const body = "上限" + "1" + ",000".repeat(n / 4) + "〜5万円 / " + "9".repeat(n) + "年度";
+      const dropped = droppedLongSpansForTest(body);
+      expect(longestRun(dropped)).toBeLessThanOrEqual(MAX_DIGIT_COMMA_RUN);
+      expect(dropped).toBe("上限￼円￼");
+    }
+  });
+
+  it("数字の式が1回の照合で読む長さは、並びの長さによらず上限で止まる", () => {
+    // 数字の式を本文の各位置から試し、1回で読む長さの最大を見る。main の本文では
+    // 並びの長さに比例して伸び、照合を始める位置の数と掛け合わせて2乗の時間になる。
+    const num = new RegExp(M_NUM, "y");
+    const maxRead = (s: string) => {
+      let max = 0;
+      for (let i = 0; i < s.length; i++) {
+        num.lastIndex = i;
+        const m = num.exec(s);
+        if (m) max = Math.max(max, m[0].length);
+      }
+      return max;
+    };
+    const reads = [1_000, 2_000, 4_000].map((n) => {
+      const body = "上限1" + ",000".repeat(n / 4) + "円 上限100万円";
+      return { main: maxRead(body.normalize("NFKC")), now: maxRead(droppedLongSpansForTest(body)) };
+    });
+    expect(reads.map((r) => r.main)).toEqual([1_001, 2_001, 4_001]);
+    for (const r of reads) expect(r.now).toBeLessThanOrEqual(MAX_DIGIT_COMMA_RUN + 11);
+  });
+
+  it("照合の式が使う文字は、どれも区間に数える文字に入っている", () => {
+    const inSpan = matchCharForTest();
+    // 先読み (?!間|以内|以上|未満|超|以下) の語は一致に入らないので、その部分だけを除く
+    const dur = "(?!間|以内|以上|未満|超|以下)";
+    const lookaheadOnly = new Set([..."間以内上未満超下"]);
+    const sources = exclusionPatternsForTest()
+      .map((rx) => rx.source.split(dur).join(""))
+      .join("") + M_AMOUNT + "〜~";
+    for (const ch of new Set([...sources])) {
+      if (/[\x00-\x7f]/.test(ch)) continue;
+      expect(inSpan.test(ch), ch).toBe(true);
+    }
+    for (const ch of [..."0123456789,.-/~ \n\t　"]) expect(inSpan.test(ch), JSON.stringify(ch)).toBe(true);
+    // 置き換えの1文字は区間にも先読みの語にも入らない
+    expect(inSpan.test("￼")).toBe(false);
+    expect(lookaheadOnly.has("￼")).toBe(false);
   });
 });
