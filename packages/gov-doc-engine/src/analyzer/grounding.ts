@@ -206,12 +206,25 @@ function shouldConvert(s: string): boolean {
  * "5〜450万" -> "50000〜4500000"、"1〜2百万" -> "1000000〜2000000"。
  * 下限が自前の単位を持つ場合 ("5万〜450万") はこの正規表現に当たらない。
  */
+const UNIT_CHARS = new Set([..."億万萬千百十"]);
+
+/**
+ * s の末尾に続く単位の文字の列を返す (無ければ空文字)。/[億万萬千百十]+$/ と同じ結果だが、
+ * 式で探すと単位の各位置から末尾まで読み直し、単位の多い本文で2乗の時間になるので、
+ * 末尾から1文字ずつ見る (#90 の後継の Codex 1周目の P2)。
+ */
+export function trailingUnits(s: string): string {
+  let i = s.length;
+  while (i > 0 && UNIT_CHARS.has(s[i - 1])) i--;
+  return s.slice(i);
+}
+
 function expandRanges(text: string): string {
   return text.replace(RANGE_RE, (m, a: string, sep: string, b: string) => {
     // 上限 b の末尾にある連続した単位列 (百万 / 千万 / 万 / 億 等) を共有単位とする。
-    const unitSuffix = b.match(/[億万萬千百十]+$/);
+    const unitSuffix = trailingUnits(b);
     if (!unitSuffix) return m;
-    const low = plain(kanjiToNumber(a + unitSuffix[0]));
+    const low = plain(kanjiToNumber(a + unitSuffix));
     const high = shouldConvert(b) ? plain(kanjiToNumber(b)) : b;
     return `${low}${sep}${high}`;
   });
