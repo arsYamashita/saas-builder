@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { uniqueName, hasAuthCredentials } from "./helpers/test-data";
+import { waitForHydration } from "./helpers/hydration";
 
 /**
  * Content CRUD tests (authenticated).
@@ -46,6 +47,8 @@ test.describe.serial("Content CRUD flow", () => {
   test("3. create a new content item", async ({ page }) => {
     await page.goto("/content/new");
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
+    // hydration の前に入力すると、最初の再描画で値が消える（helpers/hydration.ts）
+    await waitForHydration(page.locator("form").getByRole("textbox").first());
 
     await page.getByRole("textbox").first().fill(testTitle);
     await page.locator("textarea").fill("E2E test body content");
