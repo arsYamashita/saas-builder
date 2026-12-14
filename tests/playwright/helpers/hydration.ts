@@ -14,7 +14,9 @@ import { expect, type Locator } from "@playwright/test";
  * getNearestMountedFiber と同じ判定で、その fiber が確定済みの木に入っているかを見る。
  * alternate の無い fiber を親へたどる間に、まだ確定していない印（Placement = 2、
  * Hydrating = 4096）が付いた fiber があれば、まだ確定していない。たどった先が
- * 根（tag 3 の HostRoot）でなければ、木から外れている。
+ * 根（tag 3 の HostRoot）でなければ、木から外れている。alternate のある祖先で
+ * たどるのを止めるのは、Next に同梱の React 19（react-dom-client の
+ * getNearestMountedFiber）と同じである。React 18 は根まで印を見続けていた。
  *
  * 最初は根の alternate が確定済みの木を指すかで見たが、最初の hydration の途中でも
  * 通ってしまう（Codex と Gemini の指摘）。次に「要素の fiber に alternate があるか、
@@ -28,33 +30,40 @@ export async function waitForHydration(
   options: { timeout?: number } = {},
 ): Promise<void> {
   const timeout = options.timeout ?? 15000;
-  await expect
-    .poll(
-      () =>
-        locator.evaluate((el) => {
-          type Fiber = {
-            tag: number;
-            return: Fiber | null;
-            alternate: Fiber | null;
-            flags: number;
-          };
-          const HOST_ROOT = 3;
-          if (!el.isConnected) return "要素が文書から外れている";
-          const key = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
-          if (!key) return "React の fiber がまだ付いていない";
-          const UNCOMMITTED = 2 | 4096; // Placement | Hydrating
-          const own = (el as unknown as Record<string, Fiber>)[key];
-          let nearestMounted: Fiber | null = own;
-          let node = own;
-          for (let next: Fiber | null = own; next && !next.alternate; next = node.return) {
-            node = next;
-            if ((node.flags & UNCOMMITTED) !== 0) nearestMounted = node.return;
-          }
-          while (node.return) node = node.return;
-          if (node.tag !== HOST_ROOT) return "木から外れている";
-          return nearestMounted === own ? "ok" : "hydration の確定を待っている";
-        }),
-      { message: "React が要素を受け持つまで待つ", timeout },
-    )
-    .toBe("ok");
+  // 1回の評価には短い上限を付け、要素がまだ無い、作り直された、などで評価が
+  // 例外を出しても、全体の上限までは見直す (expect.poll は例外で打ち切られる)。
+  await expect(async () => {
+    const state = await locator.evaluate(
+      (el) => {
+        type Fiber = {
+          tag: number;
+          return: Fiber | null;
+          alternate: Fiber | null;
+          flags: number;
+        };
+        const HOST_ROOT = 3;
+        if (!el.isConnected) return "要素が文書から外れている";
+        const key = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+        if (!key) return "React の fiber がまだ付いていない";
+        const UNCOMMITTED = 2 | 4096; // Placement | Hydrating
+        const own = (el as unknown as Record<string, Fiber>)[key];
+        let nearestMounted: Fiber | null = own;
+        let node = own;
+        for (
+          let next: Fiber | null = own;
+          next && !next.alternate;
+          next = node.return
+        ) {
+          node = next;
+          if ((node.flags & UNCOMMITTED) !== 0) nearestMounted = node.return;
+        }
+        while (node.return) node = node.return;
+        if (node.tag !== HOST_ROOT) return "木から外れている";
+        return nearestMounted === own ? "ok" : "hydration の確定を待っている";
+      },
+      undefined,
+      { timeout: 1000 },
+    );
+    expect(state, "React が要素を受け持つまで待つ").toBe("ok");
+  }).toPass({ timeout });
 }

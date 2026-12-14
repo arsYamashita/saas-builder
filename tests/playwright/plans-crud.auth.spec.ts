@@ -47,10 +47,11 @@ test.describe.serial("Plans CRUD flow", () => {
     await page.goto("/plans/new");
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
     // hydration の前に入力すると、最初の再描画で値が消える（helpers/hydration.ts）
-    await waitForHydration(page.locator("form").getByRole("textbox").first());
+    const form = page.locator("form");
+    await waitForHydration(form.getByRole("textbox").first());
 
-    await page.getByRole("textbox").first().fill(testPlanName);
-    await page.getByRole("textbox").nth(1).fill("E2E test plan description");
+    await form.getByRole("textbox").first().fill(testPlanName);
+    await form.getByRole("textbox").nth(1).fill("E2E test plan description");
     await page.getByRole("button", { name: "作成する" }).click();
 
     await expect(page).toHaveURL(/\/plans$/, { timeout: 15000 });
