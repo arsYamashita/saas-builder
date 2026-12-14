@@ -570,7 +570,8 @@ describe("findUnsourcedFields — 長い数字とカンマの並びは金額の�
     "1", "12", "5", "0", "00", "000", "2026", "1234567890123", ",", ",000", ",234", ".", ".5",
     "1,234", "１２", "，", "．", "０", "万", "億", "千", "百", "十", "萬", "円", "〜", "～", "~",
     " ", "  ", "\n", "\t", "　", "上限", "年", "月", "日", "年度", "第", "条", "の", "令和",
-    "以内", "-", "/", "§", "A", "件",
+    "以内", "-", "/", "§", "A", "件", "平成", "昭和", "西暦", "度", "項", "号", "章", "節", "款",
+    "表", "別表", "附則", "間", "以下",
   ];
 
   it("擬似乱数で作った10万個の本文のうち上限以内の物で、読める数値が main と同じ", () => {
@@ -638,6 +639,18 @@ describe("findUnsourcedFields — 長い数字とカンマの並びは金額の�
     expect(bodyNumbersForTest(cells)).toEqual([1e18, 2e18]);
   });
 
+  it("長い並びと改行だけで隔てた隣のセルの金額は、同じ区間として根拠なしになる", () => {
+    // 改行で区間を分けないことの確かめ。分けると、改行をまたぐ除外が効かなくなる
+    const long = "1" + ",000".repeat(10);
+    const body = `<td>${long}</td><td>100万円</td>`;
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), body)).toEqual(["amount.max"]);
+    // 間に区間の外の文字 (ここでは「円」) があれば、隣の金額は残る
+    expect(findUnsourcedFields(extraction({ max: 1_000_000 }), `<td>${long}円</td><td>上限100万円</td>`)).toEqual([]);
+    // main では改行をまたいで「年」と「月」がつながり、800 を消していた。分けると 800 が残る
+    expect(mainNumbers("1".repeat(41) + "年\n800月")).not.toContain(800);
+    expect(bodyNumbersForTest("1".repeat(41) + "年\n800月")).not.toContain(800);
+  });
+
   it("上限ちょうどの並びは今までどおり読み、1文字超えると区間ごと外す", () => {
     const exact = "2000" + ",000".repeat(9); // 40文字
     expect(exact.length).toBe(MAX_DIGIT_COMMA_RUN);
@@ -702,11 +715,14 @@ describe("findUnsourcedFields — 長い数字とカンマの並びは金額の�
 
   it("照合の式が使う文字は、どれも区間に数える文字に入っている", () => {
     const inSpan = matchCharForTest();
-    // 先読み (?!間|以内|以上|未満|超|以下) の語は一致に入らないので除く
+    // 先読み (?!間|以内|以上|未満|超|以下) の語は一致に入らないので、その部分だけを除く
+    const dur = "(?!間|以内|以上|未満|超|以下)";
     const lookaheadOnly = new Set([..."間以内上未満超下"]);
-    const sources = exclusionPatternsForTest().map((rx) => rx.source).join("") + M_AMOUNT + "〜~";
+    const sources = exclusionPatternsForTest()
+      .map((rx) => rx.source.split(dur).join(""))
+      .join("") + M_AMOUNT + "〜~";
     for (const ch of new Set([...sources])) {
-      if (/[\x00-\x7f]/.test(ch) || lookaheadOnly.has(ch)) continue;
+      if (/[\x00-\x7f]/.test(ch)) continue;
       expect(inSpan.test(ch), ch).toBe(true);
     }
     for (const ch of [..."0123456789,.-/~ \n\t　"]) expect(inSpan.test(ch), JSON.stringify(ch)).toBe(true);

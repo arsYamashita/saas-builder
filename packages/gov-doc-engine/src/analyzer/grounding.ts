@@ -89,17 +89,22 @@ const EXCLUDE_RES: RegExp[] = [
 // 先読みの DUR) が見るのは区間の外の文字で、置き換えても変わらない。だから、長い並びを
 // 含まない区間の読み方は main と同じで、置き換えた区間から読めた数値だけが消える。
 // 消えた数値は根拠なしになる (止める側に倒れる)。式に文字を足したら MATCH_CHAR にも足す。
+// 空白と改行も区間に入る (除外の式が \s* で改行をまたぐため)。そのため、長い並びと空白や
+// 改行だけで隔てられた隣の行や表のセルの金額も、同じ区間として根拠なしになる。改行で区間を
+// 分けると、改行をまたぐ除外が効かなくなり、main では消えていた数値が残る (根拠ありが増える)
+// ので、分けない。
 //
 // 上限の 40 文字は、実在する金額の書き方が十分に収まる長さにした。カンマ区切りの1京円
 // 「10,000,000,000,000,000」が 22 文字、13 桁の数字に桁区切りを付けた兆の金額
 // 「9,999,999,999,999」が 17 文字。全角の数字は NFKC で半角にしてから数える。
+// 試験から上限を参照するために公開する。
 export const MAX_DIGIT_COMMA_RUN = 40;
 const MATCH_CHAR = String.raw`[\d\s,.\-/〜~億万萬千百十令和平成昭西暦年度月日第条項号章節款の表別附則§]`;
 const MATCH_SPAN_RE = new RegExp(`${MATCH_CHAR}+`, "g");
 const DIGIT_COMMA_RUN_RE = /[\d,]+/g;
 // どの式にも使われない文字 (U+FFFC)。区間を消して前後の文字が隣り合うと、先読みの
 // 「以内」などが新しく成り立つので、消さずにこの1文字を置く。
-const SPAN_PLACEHOLDER = "￼";
+const SPAN_PLACEHOLDER = "\uFFFC";
 
 function hasLongDigitCommaRun(span: string): boolean {
   for (const m of span.matchAll(DIGIT_COMMA_RUN_RE)) {
@@ -211,7 +216,8 @@ const UNIT_CHARS = new Set([..."億万萬千百十"]);
 /**
  * s の末尾に続く単位の文字の列を返す (無ければ空文字)。/[億万萬千百十]+$/ と同じ結果だが、
  * 式で探すと単位の各位置から末尾まで読み直し、単位の多い本文で2乗の時間になるので、
- * 末尾から1文字ずつ見る (#90 の後継の Codex 1周目の P2)。
+ * 末尾から1文字ずつ見る (#90 の後継の Codex 1周目の P2)。試験で式と同じ結果になるかを
+ * 確かめるために公開する。
  */
 export function trailingUnits(s: string): string {
   let i = s.length;
