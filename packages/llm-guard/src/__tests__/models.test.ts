@@ -59,7 +59,7 @@ describe("assertValidModel — サイレント劣化ガード", () => {
     expect(() => assertValidModel("claude-opus-9000")).toThrow(UnknownModelError);
   });
 
-  it("誤検知しない: haiku-4-5 は '-4-5' サフィックスだが現行世代なので許可される", () => {
+  it("誤検知しない: haiku-4-5 は '-4-5' サフィックスだが1つ前の既定 (LEGACY_MODELS) なので許可される", () => {
     // allowlist方式であることの確認 — もし正規表現ブロックリスト方式なら
     // 「-4-5で終わる」という理由で誤って弾かれてしまう。
     expect(() => assertValidModel("claude-haiku-4-5-20251001")).not.toThrow();

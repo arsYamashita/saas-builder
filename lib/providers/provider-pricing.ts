@@ -8,6 +8,15 @@
 export interface ModelPricing {
   inputPer1M: number;
   outputPer1M: number;
+  /**
+   * 入力が thresholdInputTokens を超えた呼び出しは、入力と出力の両方に
+   * この料金を使う (例: Haiku 5.5 は 100K トークンを超えると上がる)。
+   */
+  longContext?: {
+    thresholdInputTokens: number;
+    inputPer1M: number;
+    outputPer1M: number;
+  };
 }
 
 /**
@@ -28,9 +37,12 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   // "claude-opus-5-5-…" が "claude-opus-5" の行に当たらない (テストで固定)。
   "claude-opus-5-5": { inputPer1M: 4.00, outputPer1M: 20.00 },
   "claude-sonnet-5-5": { inputPer1M: 2.00, outputPer1M: 10.00 },
-  // Haiku 5.5 は入力 100K トークンまでの料金。超えると $0.50/$2.50 になるが、
-  // この表は1段なので短い入力の料金で見積もる。
-  "claude-haiku-5-5": { inputPer1M: 0.10, outputPer1M: 0.50 },
+  // Haiku 5.5 は入力 100K トークンまでが $0.10/$0.50、超えると $0.50/$2.50。
+  "claude-haiku-5-5": {
+    inputPer1M: 0.10,
+    outputPer1M: 0.50,
+    longContext: { thresholdInputTokens: 100_000, inputPer1M: 0.50, outputPer1M: 2.50 },
+  },
   "claude-opus-5": { inputPer1M: 5.00, outputPer1M: 25.00 },
   "claude-opus-4-8": { inputPer1M: 5.00, outputPer1M: 25.00 },
   "claude-sonnet-5": { inputPer1M: 2.00, outputPer1M: 10.00 },
@@ -47,21 +59,33 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
 
 /**
  * Look up pricing for a model ID.
- * Falls back to the longest matching prefix if exact match not found, so the
- * result does not depend on the order of the table's keys.
+ * Falls back to a prefix match only when the rest of the ID is a date or
+ * version suffix ("-20261001", "-001"). Among such keys the longest wins, so
+ * the result does not depend on the order of the table's keys, and an
+ * unlisted model such as "claude-opus-5-6" or "claude-opus-50" gets null
+ * instead of a neighbour's price.
  */
-export function getModelPricing(model: string): ModelPricing | null {
-  if (MODEL_PRICING[model]) return MODEL_PRICING[model];
+const VERSION_SUFFIX = /^-(\d{8}|\d{3})$/;
+
+export function getModelPricing(
+  model: string,
+  table: Record<string, ModelPricing> = MODEL_PRICING,
+): ModelPricing | null {
+  if (Object.hasOwn(table, model)) return table[model];
 
   // Prefix match: "gemini-2.0-flash-001" → "gemini-2.0-flash"
   let best: string | null = null;
-  for (const key of Object.keys(MODEL_PRICING)) {
-    if (model.startsWith(key) && (best === null || key.length > best.length)) {
+  for (const key of Object.keys(table)) {
+    if (
+      model.startsWith(key) &&
+      VERSION_SUFFIX.test(model.slice(key.length)) &&
+      (best === null || key.length > best.length)
+    ) {
       best = key;
     }
   }
 
-  return best === null ? null : MODEL_PRICING[best];
+  return best === null ? null : table[best];
 }
 
 /**
@@ -76,8 +100,12 @@ export function estimateCostUsd(
   const pricing = getModelPricing(model);
   if (!pricing) return null;
 
+  const rate =
+    pricing.longContext && inputTokens > pricing.longContext.thresholdInputTokens
+      ? pricing.longContext
+      : pricing;
   return (
-    (inputTokens / 1_000_000) * pricing.inputPer1M +
-    (outputTokens / 1_000_000) * pricing.outputPer1M
+    (inputTokens / 1_000_000) * rate.inputPer1M +
+    (outputTokens / 1_000_000) * rate.outputPer1M
   );
 }

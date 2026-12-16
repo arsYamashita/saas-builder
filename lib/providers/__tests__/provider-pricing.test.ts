@@ -47,7 +47,17 @@ describe("現行世代の料金 (指示書148 / claude-api skill 2026-11-03)", (
     ["claude-haiku-5-5", 0.1, 0.5],
     ["claude-haiku-4-5-20251001", 1, 5],
   ])("%s は $%d/$%d", (model, i, o) => {
-    expect(getModelPricing(model)).toEqual({ inputPer1M: i, outputPer1M: o });
+    expect(getModelPricing(model)).toMatchObject({ inputPer1M: i, outputPer1M: o });
+  });
+
+  it("claude-haiku-5-5 は入力が 100K トークンを超えると高い料金で見積もる", () => {
+    // 100K ちょうどは短い入力の料金
+    expect(estimateCostUsd("claude-haiku-5-5", 100_000, 1_000_000)).toBeCloseTo(0.01 + 0.5, 6);
+    // 超えたら入力も出力も $0.50/$2.50
+    expect(estimateCostUsd("claude-haiku-5-5", 100_001, 1_000_000)).toBeCloseTo(
+      (100_001 / 1_000_000) * 0.5 + 2.5,
+      6,
+    );
   });
 
   it("claude-opus-5-5 は前方一致で claude-opus-5 ($5/$25) に誤当たりしない", () => {
@@ -58,6 +68,8 @@ describe("現行世代の料金 (指示書148 / claude-api skill 2026-11-03)", (
   it("claude-sonnet-5-5 は前方一致で claude-sonnet-5 に誤当たりしない (値が同じでも行は別)", () => {
     expect(MODEL_PRICING["claude-sonnet-5-5"]).toBeDefined();
     expect(MODEL_PRICING["claude-sonnet-5-5"]).not.toBe(MODEL_PRICING["claude-sonnet-5"]);
+    expect(getModelPricing("claude-sonnet-5-5-20261001")).toBe(MODEL_PRICING["claude-sonnet-5-5"]);
+    expect(getModelPricing("claude-sonnet-5-20261001")).toBe(MODEL_PRICING["claude-sonnet-5"]);
   });
 
   it("日付付きの派生IDは前方一致で最も近い行に当たる", () => {
@@ -66,17 +78,24 @@ describe("現行世代の料金 (指示書148 / claude-api skill 2026-11-03)", (
   });
 
   it("前方一致は表の並び順によらず一番長いキーを採る", () => {
-    const original = { ...MODEL_PRICING };
-    try {
-      for (const k of Object.keys(MODEL_PRICING)) delete MODEL_PRICING[k];
-      // 短いキーを先に入れても、長いキーが選ばれること
-      MODEL_PRICING["claude-opus-5"] = { inputPer1M: 5, outputPer1M: 25 };
-      MODEL_PRICING["claude-opus-5-5"] = { inputPer1M: 4, outputPer1M: 20 };
-      expect(getModelPricing("claude-opus-5-5-20261001")).toEqual({ inputPer1M: 4, outputPer1M: 20 });
-    } finally {
-      for (const k of Object.keys(MODEL_PRICING)) delete MODEL_PRICING[k];
-      Object.assign(MODEL_PRICING, original);
-    }
+    // 短いキーを先に入れても、長いキーが選ばれること
+    const table = {
+      "claude-opus-5": { inputPer1M: 5, outputPer1M: 25 },
+      "claude-opus-5-5": { inputPer1M: 4, outputPer1M: 20 },
+    };
+    expect(getModelPricing("claude-opus-5-5-20261001", table)).toEqual({ inputPer1M: 4, outputPer1M: 20 });
+  });
+
+  it("日付や版の接尾辞でない続きは前方一致させない (表にないモデルに隣の料金を当てない)", () => {
+    expect(getModelPricing("claude-opus-50")).toBeNull();
+    expect(getModelPricing("claude-opus-5-6")).toBeNull();
+    expect(getModelPricing("claude-sonnet-5-6")).toBeNull();
+  });
+
+  it("Object.prototype の名前は料金として返さない", () => {
+    expect(getModelPricing("toString")).toBeNull();
+    expect(getModelPricing("constructor")).toBeNull();
+    expect(estimateCostUsd("toString", 1, 1)).toBeNull();
   });
 });
 
