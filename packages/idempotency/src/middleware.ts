@@ -290,7 +290,10 @@ export function withRoute<Ctx = unknown>(
     let requestHash: string;
     try {
       requestHash = await computeRequestHash(req, namespace, maxHashBodyBytes);
-    } catch {
+    } catch (err) {
+      // Only an unreadable or oversized body is the client's problem; any
+      // other failure (URL parsing, digest) is a server error and is thrown.
+      if (!(err instanceof BodyUnhashableError)) throw err;
       return jsonResponse(
         {
           error: "idempotency_body_unhashable",

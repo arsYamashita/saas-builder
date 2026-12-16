@@ -507,3 +507,57 @@ describe("withRoute when the store cannot compare content (migration 0021 not ap
     await first;
   });
 });
+
+describe("withRoute request hash, more cases", () => {
+  it("returns 422 when only the path differs under one namespace", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const handler = vi.fn(async () => Response.json({ n: 1 }));
+    const wrapped = withRoute(handler, { store, ...UNSCOPED });
+    const at = (path: string) =>
+      new Request(`http://localhost${path}`, {
+        method: "POST",
+        headers: { "Idempotency-Key": "k1", "Content-Type": "application/json" },
+        body: "{}",
+      });
+
+    await wrapped(at("/api/orders/1"), undefined);
+    const res = await wrapped(at("/api/orders/2"), undefined);
+    expect(res.status).toBe(422);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("the handler can still read the body after hashing", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const handler = vi.fn(async (req: Request) => Response.json(await req.json()));
+    const wrapped = withRoute(handler, { store, ...UNSCOPED });
+    const res = await wrapped(post('{"name":"a"}'), undefined);
+    expect(await res.json()).toEqual({ name: "a" });
+  });
+
+  it("returns 422 for an in-progress legacy row without a stored hash", async () => {
+    class LegacyInProgress extends InMemoryIdempotencyStore {
+      override async claim() {
+        return { kind: "in_progress" as const, requestHash: null };
+      }
+    }
+    const handler = vi.fn(async () => Response.json({ n: 1 }));
+    const wrapped = withRoute(handler, { store: new LegacyInProgress(), ...UNSCOPED });
+    const res = await wrapped(post('{"name":"a"}'), undefined);
+    expect(res.status).toBe(422);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when Content-Length is over the limit, without reading the body", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const handler = vi.fn(async () => Response.json({ n: 1 }));
+    const wrapped = withRoute(handler, { store, ...UNSCOPED, maxHashBodyBytes: 4 });
+    const req = new Request("http://localhost/api/orders", {
+      method: "POST",
+      headers: { "Idempotency-Key": "k1", "Content-Type": "application/json", "Content-Length": "100" },
+      body: '{"name":"abc"}',
+    });
+    const res = await wrapped(req, undefined);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("idempotency_body_unhashable");
+  });
+});
