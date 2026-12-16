@@ -60,12 +60,12 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
 /**
  * Look up pricing for a model ID.
  * Falls back to a prefix match only when the rest of the ID is a date or
- * version suffix ("-20261001", "-001"). Among such keys the longest wins, so
+ * version suffix ("-20261001", "-2024-08-06", "-001"). Among such keys the longest wins, so
  * the result does not depend on the order of the table's keys, and an
  * unlisted model such as "claude-opus-5-6" or "claude-opus-50" gets null
  * instead of a neighbour's price.
  */
-const VERSION_SUFFIX = /^-(\d{8}|\d{3})$/;
+const VERSION_SUFFIX = /^-(\d{8}|\d{4}-\d{2}-\d{2}|\d{3})$/;
 
 export function getModelPricing(
   model: string,

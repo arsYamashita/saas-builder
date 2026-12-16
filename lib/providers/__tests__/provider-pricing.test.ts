@@ -19,6 +19,11 @@ describe("getModelPricing", () => {
     expect(p!.inputPer1M).toBe(0.10);
   });
 
+  it("returns prefix match for OpenAI-style dated model IDs", () => {
+    expect(getModelPricing("gpt-4o-2024-08-06")).toBe(MODEL_PRICING["gpt-4o"]);
+    expect(getModelPricing("gpt-4o-mini-2024-07-18")).toBe(MODEL_PRICING["gpt-4o-mini"]);
+  });
+
   it("returns null for unknown model", () => {
     expect(getModelPricing("llama-3-70b")).toBeNull();
   });
@@ -77,8 +82,8 @@ describe("現行世代の料金 (指示書148 / claude-api skill 2026-11-03)", (
     expect(getModelPricing("claude-opus-5-20261001")!.inputPer1M).toBe(5);
   });
 
-  it("前方一致は表の並び順によらず一番長いキーを採る", () => {
-    // 短いキーを先に入れても、長いキーが選ばれること
+  it("前方一致は表の並び順によらず、残りが接尾辞になるキーに当たる", () => {
+    // 前方一致するが残りが接尾辞でない短いキーを先に入れても、長いキーが選ばれること
     const table = {
       "claude-opus-5": { inputPer1M: 5, outputPer1M: 25 },
       "claude-opus-5-5": { inputPer1M: 4, outputPer1M: 20 },
@@ -112,6 +117,11 @@ describe("estimateCostUsd", () => {
     // = 0.03 + 0.075 = 0.105
     const cost = estimateCostUsd("claude-sonnet-4-20250514", 10_000, 5_000);
     expect(cost).toBeCloseTo(0.105, 4);
+  });
+
+  it("returns prefix match for OpenAI-style dated model IDs", () => {
+    expect(getModelPricing("gpt-4o-2024-08-06")).toBe(MODEL_PRICING["gpt-4o"]);
+    expect(getModelPricing("gpt-4o-mini-2024-07-18")).toBe(MODEL_PRICING["gpt-4o-mini"]);
   });
 
   it("returns null for unknown model", () => {
