@@ -224,7 +224,12 @@ async function insertProfileIfMissing(
   if (insertError && (insertError as { code?: string }).code !== "23505") {
     return { data: null, error: insertError };
   }
-  return supabase.from("users").select("*").eq("id", profile.id).single();
+  const reread = await supabase.from("users").select("*").eq("id", profile.id).single();
+  // 23505 のあとで同じ id の行が無い = 別の人の email。原因の分かる元のエラーを返す。
+  if (insertError && reread.error) {
+    return { data: null, error: insertError };
+  }
+  return reread;
 }
 
 /**
@@ -235,7 +240,8 @@ async function insertProfileIfMissing(
  * 所属を無効にされた人なので、新しいテナントを作らない (RPC 側でも断る)。
  * migration 0020 の前の DB では立て直さない (SignupTenantRpcMissingError)。
  *
- * 戻り値は、立て直しを試したか。false のときは呼び出し側が前と同じエラーにする。
+ * 戻り値は、立て直しを試したか。呼び出し側は結果によらず所属を探し直す
+ * (同時に走った別の立て直しが作っていることがあるため)。
  */
 export async function recoverInterruptedSignup(user: {
   id: string;
