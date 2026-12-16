@@ -1,5 +1,6 @@
 import { getAuthSession } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/db/supabase/admin";
+import { recoverInterruptedSignup } from "@/lib/auth/signup-flow";
 import { resetStuckSteps } from "@/lib/db/step-review";
 import type { GenerationStep } from "@/types/generation-run";
 
@@ -12,11 +13,20 @@ export async function requireCurrentUser() {
 
   const supabase = createAdminClient();
 
-  const { data: userRecord, error } = await supabase
-    .from("users")
-    .select("*")
-    .eq("id", session.user.id)
-    .single();
+  const fetchProfile = () =>
+    supabase.from("users").select("*").eq("id", session.user.id).single();
+
+  let { data: userRecord, error } = await fetchProfile();
+
+  // users の行が無い (PGRST116 = 0 行) のは、auth.signUp の後、users の
+  // upsert の前に登録が止まった場合。ログイン後の入口はここを最初に通るので、
+  // 1 回だけ立て直して (recoverInterruptedSignup)、もう一度探す。再帰はしない。
+  // DB 障害など他のエラーでは立て直さない。migration 0020 の前の DB では
+  // users の行は作られるが、テナントは作らない。
+  if (error?.code === "PGRST116") {
+    await recoverInterruptedSignup(session.user);
+    ({ data: userRecord, error } = await fetchProfile());
+  }
 
   if (error) {
     throw new Error(`User profile not found: ${error.message}`);
@@ -42,15 +52,35 @@ export async function requireTenantUser() {
   // land in a different tenant on each call. Order by created_at + id so the
   // same (earliest-joined) tenant is always selected.
   // See [[multitenant_tenant_selection_nondeterministic]].
-  const { data: tenantUser } = await supabase
-    .from("tenant_users")
-    .select("tenant_id")
-    .eq("user_id", user.id)
-    .eq("status", "active")
-    .order("created_at", { ascending: true })
-    .order("id", { ascending: true })
-    .limit(1)
-    .single();
+  const fetchMembership = () =>
+    supabase
+      .from("tenant_users")
+      .select("tenant_id")
+      .eq("user_id", user.id)
+      .eq("status", "active")
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(1)
+      .single();
+
+  // 0 行 (PGRST116) 以外のエラーは DB の障害なので、立て直しに入らずそのまま投げる。
+  const readMembership = async () => {
+    const { data, error } = await fetchMembership();
+    if (error && error.code !== "PGRST116") {
+      throw new Error(`Failed to fetch tenant membership: ${error.message}`);
+    }
+    return data;
+  };
+
+  let tenantUser = await readMembership();
+
+  // users の行はあるが所属が無い人 (users の upsert のあとで登録が止まった人) も、
+  // getCurrentTenantForUser と同じく 1 回だけ立て直す。
+  // 立て直しを試さなかったときも探し直す (同時に走った別の立て直しが作っていることがある)。
+  if (!tenantUser) {
+    await recoverInterruptedSignup(user);
+    tenantUser = await readMembership();
+  }
 
   if (!tenantUser) {
     throw new Error("Unauthorized");
