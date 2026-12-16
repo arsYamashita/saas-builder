@@ -26,11 +26,14 @@
  * "usage_settle_error" は失敗した呼び出しの予約の精算(release/finalize)を台帳に
  * 書けなかったことを表す。DB の障害や同じ予約の二重精算で起き、黙っていると
  * 使用量の台帳が実際とずれたまま気づけない (PR #73 の Codex P2)。
+ * "max_tokens" は応答が出力の上限で打ち切られたことを表す。思考を切れない
+ * モデルでは思考が上限を使い切ることがあり、JSON の解析の失敗と分けて数える。
  */
 export type AiFailureReason =
   | "api_key_missing"
   | "call_error"
   | "json_parse_error"
+  | "max_tokens"
   | "refusal"
   | "selector_missing"
   | "source_moved"

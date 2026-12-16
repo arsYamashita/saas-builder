@@ -97,15 +97,24 @@ rationale. Override via the adapter's `options.dailyTokenLimit` /
 
 ## Model IDs
 
-`MODELS` is the single source of truth for which Claude model string to call.
-`assertValidModel()` is an **allowlist** check (not a version-number
-blocklist) — it only accepts the exact values in `MODELS`. This is
-deliberate: pattern-matching on version suffixes (e.g. rejecting anything
-ending in `-4-5`) would incorrectly reject `claude-haiku-4-5-20251001`, which
-is still the current Haiku generation. Any ID outside the allowlist —
-unknown, empty, or an old generation like `claude-sonnet-4-5` — throws
-`UnknownModelError` (generic user-facing message; full detail goes to
-`console.error` only, per `api_error_message_internal_leak` KB guidance).
+`MODELS` is the single source of truth for which Claude model string to call
+(`opus: claude-opus-5-5`, `sonnet: claude-sonnet-5-5`, `haiku:
+claude-haiku-5-5`). `assertValidModel()` is an **allowlist** check (not a
+version-number blocklist) — it accepts the exact values in `MODELS` and in
+`LEGACY_MODELS`, the previous defaults (`claude-opus-4-8`, `claude-sonnet-5`,
+`claude-haiku-4-5-20251001`). `LEGACY_MODELS` exists so that an environment
+override such as `GOV_DOC_ENGINE_CLAUDE_MODEL` that still holds a previous
+default keeps working after a default bump; new code should use `MODELS`.
+Pattern-matching on version suffixes is avoided on purpose: rejecting
+anything ending in `-4-5` would also reject `claude-haiku-4-5-20251001`. Any
+ID outside the allowlist — unknown, empty, or an older generation like
+`claude-sonnet-4-5` — throws `UnknownModelError` (generic user-facing
+message; full detail goes to `console.error` only, per
+`api_error_message_internal_leak` KB guidance).
+
+When bumping a default, move the old value into `LEGACY_MODELS` and drop the
+entry that was there before only after checking that no deployed environment
+still uses it.
 
 `packages/gov-doc-engine/src/config/models.ts` and `lib/ai/models.ts` both
 re-export from this module — see those files for the app-level wiring.

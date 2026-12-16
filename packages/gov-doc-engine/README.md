@@ -59,7 +59,7 @@ class DocumentWatcher {
 | --- | --- |
 | `llm_api_unbounded_text_input` | `schema.ts` の `DiffAnalysisRequestSchema`（`previousText`/`currentText` に `.max(MAX_DIFF_TEXT_LENGTH)` = 100,000文字上限。saas-builder本体の `/api/documents/diff` と同じ上限を踏襲） |
 | `claude_api_user_cost_limit_missing` | `usage-guard.ts`（`TenantUsageGuard` インターフェイス + `applyReservation()`/`reservationAdjustment()` 純関数 + `InMemoryTenantUsageGuard` 参照実装。ai-business-navigator の `reserve_api_usage()` ON CONFLICT アトミックカウンタ方式を移植・汎化。`claude-client.ts` の `analyzeDiff()` が呼び出し前に `reserve()`、成功後に `finalize()`、失敗時に `settleOnFailure()` を必ず呼ぶ（`release()` は4xxで断られたときだけ。5xxと状態の無い失敗は見込み額で確定する。SDKの自動再試行は切ってあり、1回の予約で上流へ送るのは1回だけ。一時的な429や529、接続の失敗では `analyzeDiff()` が予約を取り直してから呼び直す。試行は既定で3回まで、待ちは0.5秒から倍にして8秒で頭打ち（上流がretry-afterで指定した待ちには60秒まで従う）で、`deps.retry` で変えられる（回数は1から10、待ちは有限の0以上。外れた設定は予約の前に `RangeError` で止める）。精算の書き込みが失敗したら `usage_settle_error` を記録する）。`finalize()` の実測合算は `totalTokensFromUsage()` で `cache_creation_input_tokens`/`cache_read_input_tokens` も null-safe に含める — input+output のみだと cache_control 使用時に過小計上され上限をすり抜けられる、Codex P2 対応） |
-| `ai_api_silent_degradation_no_alert` | `alerts.ts`（`recordAiFailure()` + `FailureThresholdTracker`。day_care_web_app の `aiAlerts.ts` と同じ「直近1時間3回以上失敗でしきい値アラート」パターン。`claude-client.ts` は APIキー不在・呼び出し失敗・refusal・JSONパース失敗の**全経路**でこれを呼ぶ） |
+| `ai_api_silent_degradation_no_alert` | `alerts.ts`（`recordAiFailure()` + `FailureThresholdTracker`。day_care_web_app の `aiAlerts.ts` と同じ「直近1時間3回以上失敗でしきい値アラート」パターン。`claude-client.ts` は APIキー不在・呼び出し失敗・refusal・出力の上限での打ち切り（`max_tokens`、`AiResponseTruncatedError`）・JSONパース失敗の**全経路**でこれを呼ぶ） |
 
 公開 API（抜粋）:
 
@@ -70,7 +70,7 @@ createClaudeClientFromEnv(): ClaudeMessagesClient | null   // ANTHROPIC_API_KEY 
 resolveClaudeModel(): string                                // config/models.ts 経由でモデルIDを解決
 ```
 
-モデル ID は `src/config/models.ts` で一元管理し、呼び出し箇所に直書きしない（2026-07-06 の aria-app 「deprecated型番8ファイル直書き」事件を踏まえた設計）。既定値は `claude-opus-4-8`（`~/.claude/skills/claude-api/SKILL.md` の現行推奨に準拠）。環境変数 `GOV_DOC_ENGINE_CLAUDE_MODEL` で上書き可能。
+モデル ID は `src/config/models.ts` で一元管理し、呼び出し箇所に直書きしない（2026-07-06 の aria-app 「deprecated型番8ファイル直書き」事件を踏まえた設計）。既定値は `claude-opus-5-5`（`MODELS.opus`。claude-api skill のキャッシュ 2026-11-03 の現行推奨に準拠）。環境変数 `GOV_DOC_ENGINE_CLAUDE_MODEL` で上書きできる。上書き値は `@saas/llm-guard` の `MODELS` か、1つ前の既定を集めた `LEGACY_MODELS`（`claude-opus-4-8`、`claude-sonnet-5`、`claude-haiku-4-5-20251001`）のどれかでなければ `UnknownModelError` になる。前の既定が環境変数に残っていても止まらない。
 
 ### 適用層 (`src/application/`)
 
