@@ -11,11 +11,11 @@
     "./server": "./src/server.ts"
   },
   "dependencies": {
-    "@supabase/ssr": "^0.5.0",
+    "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.45.0",
     "server-only": "^0.0.1"
   },
   "peerDependencies": {
-    "next": "^15.5.28"
+    "next": "^15.5.28 || ^16.5.1"
   }
 }

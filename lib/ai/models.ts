@@ -10,6 +10,7 @@
  */
 export {
   MODELS,
+  LEGACY_MODELS,
   assertValidModel,
   resolveModelFromEnv,
   UnknownModelError,

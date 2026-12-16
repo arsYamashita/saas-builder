@@ -14,6 +14,8 @@ export {
   applyReservation,
   reservationAdjustment,
   InMemoryTenantUsageGuard,
+  ReservationAlreadySettledError,
+  settleOnce,
   yyyyMM,
   yyyyMMdd,
   type Reservation,
@@ -21,6 +23,12 @@ export {
   type TenantUsageGuard,
   type InMemoryTenantUsageGuardOptions,
 } from "./core/reservation";
+
+export {
+  isProviderStatusRejection,
+  settleOnFailure,
+  type SettleOutcome,
+} from "./core/settle";
 
 export {
   InMemoryAlertSink,
@@ -33,6 +41,7 @@ export { checkAndReserveUsage, type UsageCheckResult } from "./core/quota-guard"
 
 export {
   MODELS,
+  LEGACY_MODELS,
   assertValidModel,
   resolveModelFromEnv,
   UnknownModelError,

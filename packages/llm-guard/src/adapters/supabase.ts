@@ -29,6 +29,7 @@ import type { AlertSink } from "../core/alerts";
 import { DEFAULT_DAILY_TOKEN_LIMIT, DEFAULT_MONTHLY_TOKEN_LIMIT } from "../core/limits";
 import {
   reservationAdjustment,
+  settleOnce,
   yyyyMM,
   yyyyMMdd,
   type Reservation,
@@ -137,13 +138,15 @@ export function supabaseUsageStore(
       return { tenantId, estimatedTokens: tokens, dailyKey, monthlyKey };
     },
 
+    // 精算は1つの予約につき1回だけ (settleOnce)。同じ予約を二度 release すると
+    // ほかの予約の使用量まで減らせる (PR #73 の Codex P2)。
     async finalize(reservation: Reservation, actualTokens: number): Promise<void> {
       const delta = reservationAdjustment(reservation.estimatedTokens, actualTokens);
-      await adjust(reservation, delta);
+      await settleOnce(reservation, () => adjust(reservation, delta));
     },
 
     async release(reservation: Reservation): Promise<void> {
-      await adjust(reservation, -reservation.estimatedTokens);
+      await settleOnce(reservation, () => adjust(reservation, -reservation.estimatedTokens));
     },
   };
 }

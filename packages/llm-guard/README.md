@@ -58,7 +58,21 @@ if (!check.allowed) {
 }
 // check.reservation carries the reservation-time period keys — pass it back:
 //   on success: await guard.finalize(check.reservation, actualTokens)
-//   on failure: await guard.release(check.reservation)
+//   on failure: await settleOnFailure(guard, check.reservation, err)
+//     (release only when the provider rejected with a 4xx status; 5xx may
+//      come back after the upstream already generated and billed, and
+//      timeouts, dropped connections and aborts may have been billed partly,
+//      so all of those are finalized at the estimate instead)
+//     settleOnFailure never throws. It returns "release_failed" or
+//     "finalize_failed" when the ledger write failed; alert on those.
+// Settle each reservation once. A second finalize/release on the same
+// Reservation object throws ReservationAlreadySettledError and leaves the
+// ledger untouched (a second release used to subtract other reservations'
+// usage). A settle whose write failed still counts as settled: the DB may
+// have applied it before the error came back, so do not call it again;
+// alert and reconcile instead. The check is per object: a reservation serialized and restored in
+// another process is not caught, which would need a reservation id in the DB.
+// To retry the LLM call, reserve again and settle each attempt on its own.
 // This guarantees the adjustment lands in the bucket the reservation was made
 // in, even if the call crosses a UTC day/month boundary (Codex P2 on PR #39).
 
@@ -83,15 +97,24 @@ rationale. Override via the adapter's `options.dailyTokenLimit` /
 
 ## Model IDs
 
-`MODELS` is the single source of truth for which Claude model string to call.
-`assertValidModel()` is an **allowlist** check (not a version-number
-blocklist) — it only accepts the exact values in `MODELS`. This is
-deliberate: pattern-matching on version suffixes (e.g. rejecting anything
-ending in `-4-5`) would incorrectly reject `claude-haiku-4-5-20251001`, which
-is still the current Haiku generation. Any ID outside the allowlist —
-unknown, empty, or an old generation like `claude-sonnet-4-5` — throws
-`UnknownModelError` (generic user-facing message; full detail goes to
-`console.error` only, per `api_error_message_internal_leak` KB guidance).
+`MODELS` is the single source of truth for which Claude model string to call
+(`opus: claude-opus-5-5`, `sonnet: claude-sonnet-5-5`, `haiku:
+claude-haiku-5-5`). `assertValidModel()` is an **allowlist** check (not a
+version-number blocklist) — it accepts the exact values in `MODELS` and in
+`LEGACY_MODELS`, the previous defaults (`claude-opus-4-8`, `claude-sonnet-5`,
+`claude-haiku-4-5-20251001`). `LEGACY_MODELS` exists so that an environment
+override such as `GOV_DOC_ENGINE_CLAUDE_MODEL` that still holds a previous
+default keeps working after a default bump; new code should use `MODELS`.
+Pattern-matching on version suffixes is avoided on purpose: rejecting
+anything ending in `-4-5` would also reject `claude-haiku-4-5-20251001`. Any
+ID outside the allowlist — unknown, empty, or an older generation like
+`claude-sonnet-4-5` — throws `UnknownModelError` (generic user-facing
+message; full detail goes to `console.error` only, per
+`api_error_message_internal_leak` KB guidance).
+
+When bumping a default, move the old value into `LEGACY_MODELS` and drop the
+entry that was there before only after checking that no deployed environment
+still uses it.
 
 `packages/gov-doc-engine/src/config/models.ts` and `lib/ai/models.ts` both
 re-export from this module — see those files for the app-level wiring.

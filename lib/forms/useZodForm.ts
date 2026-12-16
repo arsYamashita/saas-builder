@@ -22,11 +22,13 @@ import type { z } from "zod";
  * a field is left, then live-update while the user fixes it). Callers can
  * override either via `options`.
  */
-export function useZodForm<TSchema extends z.ZodType<FieldValues, any, any>>(
-  schema: TSchema,
-  options?: Omit<UseFormProps<z.infer<TSchema>>, "resolver">
-): UseFormReturn<z.infer<TSchema>> {
-  return useForm<z.infer<TSchema>>({
+export function useZodForm<TInput extends FieldValues, TOutput extends FieldValues>(
+  schema: z.ZodType<TOutput, TInput>,
+  options?: Omit<UseFormProps<TInput, any, TOutput>, "resolver">
+): UseFormReturn<TInput, any, TOutput> {
+  // Zod 4 と @hookform/resolvers 5 では、フォームが持つ値はスキーマの入力の型、
+  // handleSubmit に渡る値は検証後の出力の型になる。
+  return useForm<TInput, any, TOutput>({
     resolver: zodResolver(schema),
     mode: "onBlur",
     reValidateMode: "onChange",

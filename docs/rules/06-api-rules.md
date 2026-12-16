@@ -118,6 +118,16 @@ construct a webhook event without signature verification).
   UNIQUE constraint on `stripe_subscription_id` does not stop two
   DIFFERENT Stripe subscriptions being created for the same user. See
   [[stripe_recurring_subscription_missing_conflict_guard]].
+- Checkout `success_url` / `cancel_url` (and any other return URL handed to
+  Stripe) MUST NOT be taken verbatim from the request body: that is an
+  open redirect after payment. Either build them server-side from
+  `NEXT_PUBLIC_APP_URL`, or validate client-supplied values so only a path
+  starting with a single `/` or an absolute URL whose
+  `new URL(value).origin` exactly equals the app origin is accepted (never
+  a prefix match). Reject `//host`, backslashes, control characters,
+  `user@host` credentials and non-http(s) schemes. See
+  `templates/community_membership_saas/src/lib/return-url.ts` for the
+  reference implementation.
 - Any code that creates a Stripe Product+Price pair (a billing plan
   management feature, etc.) MUST go through
   `createBillingProductAndPrice()` from `@/lib/payments`, never a bare

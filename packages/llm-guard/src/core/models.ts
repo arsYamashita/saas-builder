@@ -10,27 +10,46 @@
  * 残っていた。再発防止のため、モデル ID は必ずこのモジュール経由で解決し、
  * 呼び出し側は `MODELS.opus` 等の定数のみを参照する。
  *
- * 値の根拠: ~/.claude/skills/claude-api/SKILL.md（キャッシュ日時 2026-06-24）
- * の Current Models 表 + shared/models.md の Programmatic Model Discovery
- * セクションで確認したエイリアス。
- * - opus:   claude-opus-4-8   (Current — 明示指定がない限り既定でこれを使う)
- * - sonnet: claude-sonnet-5   (Current)
- * - haiku:  claude-haiku-4-5-20251001 (Current。alias は claude-haiku-4-5
- *   だが、複数リポジトリの既存コードが日付付きフル ID を使っていたため
- *   （aria-for-salon-app, ai-business-navigator）フル ID を採用して統一)
+ * 値の根拠: claude-api skill のキャッシュ（2026-11-03）の Current Models 表。
+ * Models API での実在確認は API キーを使わない方針のため未実施（表のみが根拠）。
+ * 2026-10-09 指示書 148 / 2026-12-16 更新: 既定を現行世代へ上げた。
+ * - opus:   claude-opus-5-5   (Current — 明示指定がない限り既定でこれを使う)
+ * - sonnet: claude-sonnet-5-5 (Current)
+ * - haiku:  claude-haiku-5-5  (Current。2026-11 の表で Haiku 4.5 の後継になった)
+ *
+ * 既定を上げる前の値（`LEGACY_MODELS`）も許可リストに残す。環境変数
+ * （例: GOV_DOC_ENGINE_CLAUDE_MODEL）に前の既定が書かれたまま配備されても
+ * `UnknownModelError` で止まらないようにするため。前の既定より古い ID は
+ * 今までどおり拒む。
  */
 
 export const MODELS = {
+  opus: "claude-opus-5-5",
+  sonnet: "claude-sonnet-5-5",
+  haiku: "claude-haiku-5-5",
+} as const;
+
+/**
+ * 1つ前の既定。新しく書くコードでは使わない（MODELS を使う）。
+ * 環境変数での上書きを壊さないためだけに許可する。
+ */
+export const LEGACY_MODELS = {
   opus: "claude-opus-4-8",
   sonnet: "claude-sonnet-5",
   haiku: "claude-haiku-4-5-20251001",
 } as const;
 
 export type ModelRole = keyof typeof MODELS;
-export type ModelId = (typeof MODELS)[ModelRole];
+/** 許可リストにある ID（現行の既定と1つ前の既定）。 */
+export type ModelId =
+  | (typeof MODELS)[ModelRole]
+  | (typeof LEGACY_MODELS)[keyof typeof LEGACY_MODELS];
 
-/** allowlist — MODELS の値のみを「現行世代」として許可する。 */
-const ALLOWED_MODEL_IDS: ReadonlySet<string> = new Set(Object.values(MODELS));
+/** allowlist — MODELS と LEGACY_MODELS の値だけを許可する。 */
+const ALLOWED_MODEL_IDS: ReadonlySet<string> = new Set<string>([
+  ...Object.values(MODELS),
+  ...Object.values(LEGACY_MODELS),
+]);
 
 /**
  * サイレント劣化エラー。
@@ -51,15 +70,15 @@ export class UnknownModelError extends Error {
 }
 
 /**
- * 未知/空文字/旧世代（`MODELS` の定数値以外）のモデル ID で呼び出そうとしたら
+ * 未知/空文字/旧世代（`MODELS` と `LEGACY_MODELS` の値以外）のモデル ID で呼び出そうとしたら
  * 黙って動かさず例外を投げる。呼び出し側（起動時 or Claude 呼び出し直前）で
  * 必ず呼ぶこと。
  *
  * 意図的にブロックリスト（`-4-5$` 等の正規表現）ではなく allowlist にしている:
  * Haiku 4.5 のように「4-5」でも現行世代のモデルが存在するため、
  * バージョン番号パターンでの判定は既知の誤検知/見逃しを生む。
- * 「MODELS 定数の値そのものか」だけを判定基準にすることで、
- * 新モデルへの追従は MODELS を更新する1箇所に閉じ込められる。
+ * 「MODELS か LEGACY_MODELS の値そのものか」だけを判定基準にすることで、
+ * 新モデルへの追従はこのファイルの更新に閉じ込められる。
  */
 export function assertValidModel(
   modelId: string | null | undefined,

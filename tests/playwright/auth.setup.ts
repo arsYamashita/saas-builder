@@ -9,6 +9,7 @@
 
 import { test as setup, expect } from "@playwright/test";
 import path from "path";
+import { waitForHydration } from "./helpers/hydration";
 
 const authFile = path.join(__dirname, ".auth", "user.json");
 
@@ -30,6 +31,9 @@ setup("authenticate", async ({ page }) => {
 
   await page.goto("/auth/login");
   await expect(page.locator("body")).toContainText("おかえりなさい", { timeout: 10000 });
+
+  // hydration の前に入力すると、最初の再描画で値が消える（helpers/hydration.ts）
+  await waitForHydration(page.locator('input[type="email"]'));
 
   // Fill login form
   await page.locator('input[type="email"]').fill(email);

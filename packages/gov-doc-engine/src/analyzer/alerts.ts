@@ -19,16 +19,26 @@
 
 /**
  * "selector_missing" は収集層（watcher）のセレクタ不一致（サイト改装等）を表す。
- * AI 呼び出しの失敗ではないが、「監視パイプラインが静かに死ぬ」という点で
+ * "source_moved" は 200 で返る移動済みページ（soft-404）や 200 で返る 404 本文を表す。
+ * どちらも AI 呼び出しの失敗ではないが、「監視パイプラインが静かに死ぬ」という点で
  * ai_api_silent_degradation_no_alert と同種の問題のため、同じアラート経路に流す
  * (Codex P2 対応)。
+ * "usage_settle_error" は失敗した呼び出しの予約の精算(release/finalize)を台帳に
+ * 書けなかったことを表す。DB の障害や同じ予約の二重精算で起き、黙っていると
+ * 使用量の台帳が実際とずれたまま気づけない (PR #73 の Codex P2)。
+ * "max_tokens" は応答が出力の上限で打ち切られたことを表す。思考を切れない
+ * モデルでは思考が上限を使い切ることがあり、JSON の解析の失敗と分けて数える。
  */
 export type AiFailureReason =
   | "api_key_missing"
   | "call_error"
   | "json_parse_error"
+  | "max_tokens"
   | "refusal"
-  | "selector_missing";
+  | "selector_missing"
+  | "source_moved"
+  | "unsourced_numeric"
+  | "usage_settle_error";
 
 export interface AiFailureEvent {
   pipeline: string;
