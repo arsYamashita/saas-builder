@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import { NextRequest } from "next/server";
 
 // 指示書186: 登録フローをやり直せる形にする。
@@ -53,17 +53,21 @@ function createFakeDb(options: FakeOptions = {}) {
   const client = {
     from(table: string) {
       return {
-        upsert(values: Row) {
+        upsert(values: Row, opts?: { ignoreDuplicates?: boolean }) {
+          const apply = async () => {
+            await wait();
+            const i = tables[table].findIndex((r) => r.id === values.id);
+            if (i >= 0) {
+              if (!opts?.ignoreDuplicates) tables[table][i] = { ...tables[table][i], ...values };
+            } else {
+              tables[table].push({ ...values });
+            }
+            return { data: values, error: null };
+          };
           return {
-            select: () => ({
-              single: async () => {
-                await wait();
-                const i = tables[table].findIndex((r) => r.id === values.id);
-                if (i >= 0) tables[table][i] = { ...tables[table][i], ...values };
-                else tables[table].push({ ...values });
-                return { data: values, error: null };
-              },
-            }),
+            select: () => ({ single: apply }),
+            then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
+              apply().then(resolve, reject),
           };
         },
         // 素の insert は、RPC の無い DB (rpcMissing) のときだけ許す。
@@ -93,6 +97,12 @@ function createFakeDb(options: FakeOptions = {}) {
             limit: () => q,
             single: async () => {
               await wait();
+              if (table === "tenant_users") {
+                const m = activeMembership(String(filters.user_id));
+                return m
+                  ? { data: { tenant_id: m.tenant_id }, error: null }
+                  : { data: null, error: { code: "PGRST116", message: "0 rows" } };
+              }
               const row = tables[table].find((r) => r.id === filters.id);
               return row
                 ? { data: row, error: null }
@@ -104,6 +114,11 @@ function createFakeDb(options: FakeOptions = {}) {
             maybeSingle: async () => {
               await wait();
               if (table === "tenant_users") {
+                if (filters.status === undefined) {
+                  // 状態を問わない所属の確認 (recoverInterruptedSignup)
+                  const any = tables.tenant_users.find((r) => r.user_id === filters.user_id);
+                  return { data: any ? { tenant_id: any.tenant_id } : null, error: null };
+                }
                 return {
                   data: activeMembership(String(filters.user_id)),
                   error: null,
@@ -219,8 +234,8 @@ vi.mock("@/lib/db/supabase/server", () => ({
   createClient: async () => serverClientHolder.client,
 }));
 
-import { runSignupFlow } from "../signup-flow";
-import { requireCurrentUser } from "@/lib/auth/current-user";
+import { runSignupFlow, isSignupTenantRpcMissing } from "../signup-flow";
+import { requireCurrentUser, requireTenantUser } from "@/lib/auth/current-user";
 import { getCurrentTenantForUser } from "@/lib/tenant/current-tenant";
 import { POST, maxDuration } from "@/app/api/auth/signup/route";
 
@@ -364,12 +379,12 @@ describe("migration 0020 の前の DB (RPC ensure_signup_tenant が無い)", () 
   });
 
   it("所属がすでにあれば、送り直しても insert しない", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
     await runSignupFlow(signupArgs);
     await runSignupFlow(signupArgs);
     expect(db.tables.tenants).toHaveLength(1);
     expect(db.calls.rawInsert).toBe(2);
-    vi.restoreAllMocks();
   });
 
   it("所属の無い人の立て直しはせず、前と同じエラーにする (同時の立て直しで二重に作らない)", async () => {
@@ -398,6 +413,84 @@ describe("migration 0020 の前の DB (RPC ensure_signup_tenant が無い)", () 
     await expect(runSignupFlow(signupArgs)).rejects.toThrow(/Failed to create tenant/);
     expect(db.calls.rawInsert).toBe(0);
     expect(db.tables.tenants).toHaveLength(0);
+  });
+});
+
+describe("立て直しの対象と範囲", () => {
+  it("有効でない所属の行だけがある人 (無効にされた人) には新しいテナントを作らない", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One" });
+    db.tables.tenants.push({ id: "tenant-old", name: "Old", slug: "old", owner_user_id: "x", plan_type: "starter", status: "active" });
+    db.tables.tenant_users.push({ tenant_id: "tenant-old", user_id: "user-1", role: "member", status: "suspended", joined_at: "2026-01-01" });
+
+    await expect(getCurrentTenantForUser()).rejects.toThrow("Active tenant membership not found");
+    await expect(requireTenantUser()).rejects.toThrow("Unauthorized");
+    expect(db.calls.rpc).toBe(0);
+    expect(db.tables.tenants).toHaveLength(1);
+  });
+
+  it("立て直しは本人が保存した表示名を上書きしない", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One", auth_provider: "google" });
+
+    await getCurrentTenantForUser();
+
+    expect(db.tables.users).toHaveLength(1);
+    expect(db.tables.users[0]).toMatchObject({ display_name: "User One", auth_provider: "google" });
+    expect(db.tables.tenant_users).toHaveLength(1);
+  });
+
+  it("users の行はあるが所属の無い人は requireTenantUser でも立て直る", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One" });
+
+    const { tenantId } = await requireTenantUser();
+
+    expect(db.tables.tenant_users).toHaveLength(1);
+    expect(tenantId).toBe(db.tables.tenant_users[0].tenant_id);
+    await requireTenantUser();
+    expect(db.tables.tenants).toHaveLength(1);
+  });
+
+  it("同時に入口を呼んでもテナントは1つ (フェイクの RPC が既存確認をする範囲で)", async () => {
+    db = createFakeDb({ delay: () => 1 });
+    await Promise.all([
+      getCurrentTenantForUser(),
+      requireTenantUser(),
+      requireCurrentUser(),
+      getCurrentTenantForUser(),
+    ]);
+    expect(db.tables.tenants).toHaveLength(1);
+    expect(db.tables.tenant_users).toHaveLength(1);
+  });
+});
+
+describe("isSignupTenantRpcMissing", () => {
+  const msg =
+    "Could not find the function public.ensure_signup_tenant(p_name, p_slug, p_user_id) in the schema cache";
+  it("関数が無いときの PostgREST の応答だけを true にする", () => {
+    expect(isSignupTenantRpcMissing({ code: "PGRST202", message: msg, hint: null })).toBe(true);
+    expect(
+      isSignupTenantRpcMissing({
+        code: "PGRST202",
+        message: msg,
+        hint: "Perhaps you meant to call the function public.current_user_tenant_ids",
+      })
+    ).toBe(true);
+  });
+  it("名前の似た別の関数、引数の違う同じ名前の関数、ほかのコードは false", () => {
+    expect(
+      isSignupTenantRpcMissing({
+        code: "PGRST202",
+        message: "Could not find the function public.ensure_signup_tenant_v2(p_user_id) in the schema cache",
+      })
+    ).toBe(false);
+    expect(
+      isSignupTenantRpcMissing({
+        code: "PGRST202",
+        message: msg,
+        hint: "Perhaps you meant to call the function public.ensure_signup_tenant(p_name, p_user_id)",
+      })
+    ).toBe(false);
+    expect(isSignupTenantRpcMissing({ code: "42883", message: msg })).toBe(false);
+    expect(isSignupTenantRpcMissing(null)).toBe(false);
   });
 });
 

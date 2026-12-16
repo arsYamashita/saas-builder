@@ -1,9 +1,6 @@
 import { createAdminClient } from "@/lib/db/supabase/admin";
 import { getAuthSession } from "@/lib/auth/session";
-import {
-  runSignupFlow,
-  SignupTenantRpcMissingError,
-} from "@/lib/auth/signup-flow";
+import { recoverInterruptedSignup } from "@/lib/auth/signup-flow";
 
 /**
  * 自分でテナントを作らせないプラン (招待制など) の有無を確認した結果、
@@ -34,8 +31,8 @@ async function findActiveMembership(userId: string) {
 }
 
 export async function getCurrentTenantForUser() {
-  // 登録の途中で止まると users の行が無いことがある。requireCurrentUser は
-  // users の行が無いと throw するので、本人確認は session で行う。
+  // 本人確認は session で行う。users の行が無い人の立て直しも
+  // recoverInterruptedSignup が受け持つので、requireCurrentUser を通さない。
   const session = await getAuthSession();
   if (!session.user) {
     throw new Error("Unauthorized");
@@ -47,32 +44,11 @@ export async function getCurrentTenantForUser() {
     return found;
   }
 
-  // 所属が無い = 登録の途中で止まった可能性がある。runSignupFlow と同じ復旧
-  // (users の upsert と、冪等なテナント作成) を 1 回だけ行い、再度探す。
-  // 復旧は ensure_signup_tenant (user_id 単位の lock と既存確認つき) を通るので、
+  // 所属が無い = 登録の途中で止まった可能性がある。所属の行が1つも無い人だけを
+  // 1 回だけ立て直し (recoverInterruptedSignup)、再度探す。立て直しは
+  // ensure_signup_tenant (user_id 単位の lock と既存確認つき) を通るので、
   // 同時に何回呼ばれてもテナントは 1 つしかできない。再帰はしない。
-  if (ALLOW_SELF_SERVE_TENANT_RECOVERY) {
-    const displayName =
-      sessionUser.displayName ||
-      sessionUser.email.split("@")[0] ||
-      "workspace";
-
-    try {
-      await runSignupFlow({
-        userId: sessionUser.id,
-        email: sessionUser.email,
-        displayName,
-        tenantName: displayName,
-        mode: "recovery",
-      });
-    } catch (recoveryError) {
-      // migration 0020 の前の DB では立て直さず、前と同じエラーにする。
-      if (recoveryError instanceof SignupTenantRpcMissingError) {
-        throw new Error("Active tenant membership not found");
-      }
-      throw recoveryError;
-    }
-
+  if (ALLOW_SELF_SERVE_TENANT_RECOVERY && (await recoverInterruptedSignup(sessionUser))) {
     const recovered = await findActiveMembership(sessionUser.id);
     if (recovered) {
       return recovered;

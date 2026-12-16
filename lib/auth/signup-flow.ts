@@ -40,13 +40,21 @@ export class SignupTenantRpcMissingError extends Error {
  * エラー (権限、関数の中の失敗、接続) は今までどおり失敗として扱う。
  */
 export function isSignupTenantRpcMissing(
-  error: { code?: string | null; message?: string | null } | null | undefined
+  error:
+    | { code?: string | null; message?: string | null; hint?: string | null }
+    | null
+    | undefined
 ): boolean {
-  return (
-    error?.code === "PGRST202" &&
-    typeof error.message === "string" &&
-    error.message.includes("ensure_signup_tenant")
-  );
+  if (error?.code !== "PGRST202" || typeof error.message !== "string") {
+    return false;
+  }
+  // 関数の名前は完全に一致させる (ensure_signup_tenant_v2 などは別の関数)。
+  if (!error.message.startsWith("Could not find the function public.ensure_signup_tenant(")) {
+    return false;
+  }
+  // 同じ名前で引数の違う関数があるとき、PostgREST は hint でその関数を挙げる。
+  // それは「移行の前」ではなく呼び出しの誤りなので、insert に戻さない。
+  return !(typeof error.hint === "string" && error.hint.includes("ensure_signup_tenant"));
 }
 
 type AdminClient = ReturnType<typeof createAdminClient>;
@@ -107,7 +115,7 @@ async function ensureTenantForUser(
     return existingTenant;
   }
 
-  const resolvedName = tenantName || displayName || "workspace";
+  const resolvedName = tenantName.trim() || displayName.trim() || "workspace";
   const tenantSlug = `${slugify(resolvedName) || "workspace"}-${crypto
     .randomUUID()
     .slice(0, 8)}`;
@@ -198,6 +206,67 @@ async function insertTenantWithoutRpc(
   return tenant as SignupTenant;
 }
 
+async function insertProfileIfMissing(
+  supabase: AdminClient,
+  profile: Record<string, unknown> & { id: string }
+) {
+  const { error: insertError } = await supabase
+    .from("users")
+    .upsert(profile, { onConflict: "id", ignoreDuplicates: true });
+  if (insertError) {
+    return { data: null, error: insertError };
+  }
+  return supabase.from("users").select("*").eq("id", profile.id).single();
+}
+
+/**
+ * ログイン後の入口 (requireCurrentUser / requireTenantUser /
+ * getCurrentTenantForUser) から、登録の途中で止まった人を1回だけ立て直す。
+ *
+ * 立て直すのは、所属の行が1つも無い人だけ。有効でない所属の行がある人は
+ * 所属を無効にされた人なので、新しいテナントを作らない (RPC 側でも断る)。
+ * migration 0020 の前の DB では立て直さない (SignupTenantRpcMissingError)。
+ *
+ * 戻り値は、立て直しを試したか。false のときは呼び出し側が前と同じエラーにする。
+ */
+export async function recoverInterruptedSignup(user: {
+  id: string;
+  email: string;
+  displayName: string | null;
+}): Promise<boolean> {
+  const supabase = createAdminClient();
+  const { data: anyMembership, error } = await supabase
+    .from("tenant_users")
+    .select("tenant_id")
+    .eq("user_id", user.id)
+    .limit(1)
+    .maybeSingle();
+  if (error) {
+    throw new Error(`Failed to look up tenant membership: ${error.message}`);
+  }
+  if (anyMembership) {
+    return false;
+  }
+
+  const displayName =
+    user.displayName?.trim() || user.email.split("@")[0] || "workspace";
+  try {
+    await runSignupFlow({
+      userId: user.id,
+      email: user.email,
+      displayName,
+      tenantName: displayName,
+      mode: "recovery",
+    });
+  } catch (recoveryError) {
+    if (recoveryError instanceof SignupTenantRpcMissingError) {
+      return false;
+    }
+    throw recoveryError;
+  }
+  return true;
+}
+
 export async function runSignupFlow({
   userId,
   email,
@@ -209,20 +278,24 @@ export async function runSignupFlow({
 }: SignupFlowArgs) {
   const supabase = createAdminClient();
 
-  const { data: userRecord, error: userError } = await supabase
-    .from("users")
-    .upsert(
-      {
-        id: userId,
-        email,
-        display_name: displayName,
-        auth_provider: "email",
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "id" }
-    )
-    .select()
-    .single();
+  const profile = {
+    id: userId,
+    email,
+    display_name: displayName,
+    auth_provider: "email",
+    updated_at: new Date().toISOString(),
+  };
+
+  // 登録では入力で users を作り直す。立て直しでは行が無いときだけ作り、
+  // 本人が前に保存した表示名などを上書きしない。
+  const { data: userRecord, error: userError } =
+    mode === "recovery"
+      ? await insertProfileIfMissing(supabase, profile)
+      : await supabase
+          .from("users")
+          .upsert(profile, { onConflict: "id" })
+          .select()
+          .single();
 
   if (userError) {
     throw new Error(`Failed to upsert user profile: ${userError.message}`);

@@ -21,8 +21,18 @@
 -- auth.uid() が null)。authenticated / anon が直接呼ぶと他人の owner 所属を作れて
 -- しまうので、service_role だけに execute を与える。0016 と同じく、Supabase 固有の
 -- ロールは pg_roles に存在するときだけ操作し、素の Postgres でも通るようにする。
+-- 関数の作成から権限の剥奪までを1つの DO 文に入れる。1つの文なので途中で
+-- 止まれば全部が取り消され、PUBLIC に実行権限が残った関数ができない。明示の
+-- begin/commit は使わない (CLI が移行を自分のトランザクションで流すときに
+-- 外側を早く閉じてしまうため)。
+--
+-- 所属を無効にされた人 (status が active 以外の行だけがある人) には作らない。
+-- 立て直しは「登録の途中で止まって所属が1つも無い人」だけを対象にする。
 
-create or replace function public.ensure_signup_tenant(
+do $migration$
+begin
+
+  create or replace function public.ensure_signup_tenant(
   p_user_id uuid,
   p_name text,
   p_slug text
@@ -38,8 +48,8 @@ returns table (
 )
 language plpgsql
 security definer
-set search_path = public
-as $$
+set search_path = public, pg_temp
+as $fn$
 declare
   v_tenant_id uuid;
   v_created boolean := false;
@@ -59,26 +69,37 @@ begin
 
   select tu.tenant_id
     into v_tenant_id
-    from tenant_users tu
+    from public.tenant_users tu
    where tu.user_id = p_user_id
      and tu.status = 'active'
    order by tu.joined_at asc nulls last, tu.created_at asc, tu.id asc
    limit 1;
 
+  if v_tenant_id is null and exists (
+    select 1 from public.tenant_users tu where tu.user_id = p_user_id
+  ) then
+    -- 有効でない所属だけがある = 無効にされた人。新しいテナントは作らない。
+    raise exception 'ensure_signup_tenant: user has no active membership but has an inactive one'
+      using errcode = 'P0001';
+  end if;
+
   if v_tenant_id is null then
     begin
-      insert into tenants (name, slug, owner_user_id, plan_type, status)
+      insert into public.tenants (name, slug, owner_user_id, plan_type, status)
       values (p_name, p_slug, p_user_id, 'starter', 'active')
-      returning tenants.id into v_tenant_id;
+      returning id into v_tenant_id;
 
-      insert into tenant_users (tenant_id, user_id, role, status, joined_at)
+      insert into public.tenant_users (tenant_id, user_id, role, status, joined_at)
       values (v_tenant_id, p_user_id, 'owner', 'active', now());
 
       v_created := true;
     exception
       when others then
         -- 部分的に作った行はこのブロックのエラー伝播でロールバックされる。
-        -- 内部の制約名などを呼び出し元へ漏らさないよう、固定の文言で再送出する。
+        -- 原因は DB のログにだけ残し、内部の制約名などを呼び出し元へ漏らさない
+        -- よう、固定の文言で再送出する。
+        raise log 'ensure_signup_tenant: tenant creation failed for user %: % %',
+          p_user_id, sqlstate, sqlerrm;
         raise exception 'ensure_signup_tenant: tenant creation failed'
           using errcode = 'P0001';
     end;
@@ -86,15 +107,13 @@ begin
 
   return query
   select t.id, t.name, t.slug, t.owner_user_id, t.plan_type, t.status, v_created
-    from tenants t
+    from public.tenants t
    where t.id = v_tenant_id;
 end;
-$$;
+$fn$;
 
-revoke all on function public.ensure_signup_tenant(uuid, text, text) from public;
+  revoke all on function public.ensure_signup_tenant(uuid, text, text) from public;
 
-do $$
-begin
   if exists (select 1 from pg_roles where rolname = 'authenticated') then
     revoke all on function public.ensure_signup_tenant(uuid, text, text)
       from authenticated;
@@ -109,4 +128,5 @@ begin
     grant execute on function public.ensure_signup_tenant(uuid, text, text)
       to service_role;
   end if;
-end $$;
+end
+$migration$;

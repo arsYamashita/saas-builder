@@ -1,9 +1,6 @@
 import { getAuthSession } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/db/supabase/admin";
-import {
-  runSignupFlow,
-  SignupTenantRpcMissingError,
-} from "@/lib/auth/signup-flow";
+import { recoverInterruptedSignup } from "@/lib/auth/signup-flow";
 import { resetStuckSteps } from "@/lib/db/step-review";
 import type { GenerationStep } from "@/types/generation-run";
 
@@ -23,26 +20,11 @@ export async function requireCurrentUser() {
 
   // users の行が無い (PGRST116 = 0 行) のは、auth.signUp の後、users の
   // upsert の前に登録が止まった場合。ログイン後の入口はここを最初に通るので、
-  // runSignupFlow と同じ復旧 (users の upsert と冪等なテナント作成) をここで
-  // 1 回だけ行い、もう一度探す。再帰はしない。DB 障害など他のエラーでは復旧しない。
+  // 1 回だけ立て直して (recoverInterruptedSignup)、もう一度探す。再帰はしない。
+  // DB 障害など他のエラーでは立て直さない。migration 0020 の前の DB では
+  // users の行は作られるが、テナントは作らない。
   if (error?.code === "PGRST116") {
-    const displayName =
-      session.user.displayName || session.user.email.split("@")[0] || "workspace";
-    try {
-      await runSignupFlow({
-        userId: session.user.id,
-        email: session.user.email,
-        displayName,
-        tenantName: displayName,
-        mode: "recovery",
-      });
-    } catch (recoveryError) {
-      // migration 0020 の前の DB。users の行は upsert 済みなので探し直すが、
-      // テナントは作らない (所属の無い人は getCurrentTenantForUser で前と同じく止まる)。
-      if (!(recoveryError instanceof SignupTenantRpcMissingError)) {
-        throw recoveryError;
-      }
-    }
+    await recoverInterruptedSignup(session.user);
     ({ data: userRecord, error } = await fetchProfile());
   }
 
@@ -70,15 +52,24 @@ export async function requireTenantUser() {
   // land in a different tenant on each call. Order by created_at + id so the
   // same (earliest-joined) tenant is always selected.
   // See [[multitenant_tenant_selection_nondeterministic]].
-  const { data: tenantUser } = await supabase
-    .from("tenant_users")
-    .select("tenant_id")
-    .eq("user_id", user.id)
-    .eq("status", "active")
-    .order("created_at", { ascending: true })
-    .order("id", { ascending: true })
-    .limit(1)
-    .single();
+  const fetchMembership = () =>
+    supabase
+      .from("tenant_users")
+      .select("tenant_id")
+      .eq("user_id", user.id)
+      .eq("status", "active")
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(1)
+      .single();
+
+  let { data: tenantUser } = await fetchMembership();
+
+  // users の行はあるが所属が無い人 (users の upsert のあとで登録が止まった人) も、
+  // getCurrentTenantForUser と同じく 1 回だけ立て直す。
+  if (!tenantUser && (await recoverInterruptedSignup(user))) {
+    ({ data: tenantUser } = await fetchMembership());
+  }
 
   if (!tenantUser) {
     throw new Error("Unauthorized");
