@@ -468,3 +468,42 @@ describe("withRoute request hash", () => {
     expect(await res.json()).toEqual({ a: 1 });
   });
 });
+
+describe("withRoute when the store cannot compare content (migration 0021 not applied)", () => {
+  /** In-memory store that behaves like the Supabase store before 0021. */
+  class NoHashStore extends InMemoryIdempotencyStore {
+    override async claim(scope: string, key: string, ttlMs: number) {
+      const out = await super.claim(scope, key, ttlMs, null);
+      return out.kind === "own" ? out : { ...out, hashUnavailable: true };
+    }
+  }
+
+  it("replays the previous response as before the hash existed", async () => {
+    const handler = vi.fn(async () => Response.json({ n: 1 }));
+    const wrapped = withRoute(handler, { store: new NoHashStore(), ...UNSCOPED });
+
+    await wrapped(post('{"name":"a"}'), undefined);
+    const res = await wrapped(post('{"name":"a"}'), undefined);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Idempotency-Replayed")).toBe("true");
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers 409 while in progress instead of 422", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const handler = vi.fn(async () => {
+      await gate;
+      return Response.json({ n: 1 });
+    });
+    const wrapped = withRoute(handler, { store: new NoHashStore(), ...UNSCOPED });
+
+    const first = wrapped(post('{"name":"a"}'), undefined);
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    const other = await wrapped(post('{"name":"b"}'), undefined);
+    expect(other.status).toBe(409);
+    release();
+    await first;
+  });
+});

@@ -305,8 +305,11 @@ export function withRoute<Ctx = unknown>(
 
     // Same key, different content (or a stored hash that is missing, which
     // cannot be proven equal): refuse rather than replay or report 409.
+    // A store without the request_hash column (migration 0021 not applied)
+    // cannot compare content; then behave as before the hash existed.
     if (
       (claim.kind === "completed" || claim.kind === "in_progress") &&
+      !claim.hashUnavailable &&
       claim.requestHash !== requestHash
     ) {
       return jsonResponse(

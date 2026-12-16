@@ -205,6 +205,24 @@ export interface SupabaseIdempotencyStoreOptions {
  * caller whose TTL lapsed mid-flight and was reclaimed by someone else
  * can never clobber the new owner's row — see `ClaimOutcome["own"].token`.
  */
+/**
+ * PostgREST's answer when a write names a column the table does not have:
+ * code PGRST204, "Could not find the 'request_hash' column of '<table>' in
+ * the schema cache". Only this exact answer means "migration 0021 is not
+ * applied yet"; any other error is a real failure.
+ */
+export function isRequestHashColumnMissing(
+  error: { code?: unknown; message?: unknown } | null | undefined,
+  table: string
+): boolean {
+  const e = error;
+  return (
+    e?.code === "PGRST204" &&
+    typeof e.message === "string" &&
+    e.message.startsWith(`Could not find the 'request_hash' column of '${table}' `)
+  );
+}
+
 export function createSupabaseIdempotencyStore(
   client: SupabaseLike,
   options: SupabaseIdempotencyStoreOptions = {}
@@ -236,24 +254,32 @@ export function createSupabaseIdempotencyStore(
     const expiresAtIso = new Date(Date.now() + ttlMs).toISOString();
     const token = randomToken();
 
-    const { data: inserted, error: insertError } = await client
-      .from(table)
-      .upsert(
-        {
-          scope,
-          key,
-          status: "processing",
-          token,
-          request_hash: requestHash,
-          started_at: nowIso,
-          expires_at: expiresAtIso,
-          response_status: null,
-          response_body: null,
-          completed_at: null,
-        },
-        { onConflict: "scope,key", ignoreDuplicates: true }
-      )
-      .select();
+    const claimRow = (withHash: boolean) => ({
+      scope,
+      key,
+      status: "processing",
+      token,
+      ...(withHash ? { request_hash: requestHash } : {}),
+      started_at: nowIso,
+      expires_at: expiresAtIso,
+      response_status: null,
+      response_body: null,
+      completed_at: null,
+    });
+    const upsertClaim = (withHash: boolean) =>
+      client
+        .from(table)
+        .upsert(claimRow(withHash), { onConflict: "scope,key", ignoreDuplicates: true })
+        .select();
+
+    let hashColumnMissing = false;
+    let { data: inserted, error: insertError } = await upsertClaim(true);
+    if (insertError && isRequestHashColumnMissing(insertError, table)) {
+      // Migration 0021 not applied yet: claim exactly as before the hash
+      // existed, and tell the caller it cannot compare content.
+      hashColumnMissing = true;
+      ({ data: inserted, error: insertError } = await upsertClaim(false));
+    }
 
     if (insertError) {
       throw new Error(`idempotency claim insert failed: ${insertError.message}`);
@@ -276,12 +302,16 @@ export function createSupabaseIdempotencyStore(
       return claim(scope, key, ttlMs, requestHash, attempt + 1);
     }
 
+    const storedHash = (existing.request_hash as string | null | undefined) ?? null;
+    const hashFlag = hashColumnMissing ? { hashUnavailable: true as const } : {};
+
     if (existing.status === "completed") {
       return {
         kind: "completed",
         status: (existing.response_status as number) ?? 200,
         body: existing.response_body,
-        requestHash: (existing.request_hash as string | null | undefined) ?? null,
+        requestHash: storedHash,
+        ...hashFlag,
       };
     }
 
@@ -290,23 +320,25 @@ export function createSupabaseIdempotencyStore(
     if (expiresAt > Date.now()) {
       return {
         kind: "in_progress",
-        requestHash: (existing.request_hash as string | null | undefined) ?? null,
+        requestHash: storedHash,
+        ...hashFlag,
       };
     }
 
     // Stale — attempt atomic reclaim with a fresh token.
+    const reclaimRow = {
+      status: "processing",
+      token,
+      ...(hashColumnMissing ? {} : { request_hash: requestHash }),
+      started_at: nowIso,
+      expires_at: expiresAtIso,
+      response_status: null,
+      response_body: null,
+      completed_at: null,
+    };
     const { data: reclaimed, error: reclaimError } = await client
       .from(table)
-      .update({
-        status: "processing",
-        token,
-        request_hash: requestHash,
-        started_at: nowIso,
-        expires_at: expiresAtIso,
-        response_status: null,
-        response_body: null,
-        completed_at: null,
-      })
+      .update(reclaimRow)
       .eq("scope", scope)
       .eq("key", key)
       .eq("status", "processing")

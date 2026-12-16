@@ -78,8 +78,13 @@ export const POST = withRoute(handlePost, {
   body]` (parsed JSON, or the raw text when the body is not JSON). Query
   order and JSON key order do not matter; any other change does. The hash
   is stored in `idempotency_keys.request_hash` (migration
-  `0020_idempotency_request_hash.sql`). A row with no stored hash (written
+  `0021_idempotency_request_hash.sql`). A row with no stored hash (written
   before the migration) never matches, so it answers 422 (fail-closed).
+  Until the migration is applied, `createSupabaseIdempotencyStore` sees
+  PostgREST's "Could not find the 'request_hash' column" answer (PGRST204),
+  claims without the column and reports `hashUnavailable`; `withRoute` then
+  replays or answers 409 exactly as before the hash existed. Any other
+  error still fails the claim. Apply 0021 before relying on the 422.
 - Body unreadable, already consumed, or larger than `maxHashBodyBytes`
   (default 1 MiB) → `400 { error: "idempotency_body_unhashable" }`. The
   check is never skipped to let such a request through.

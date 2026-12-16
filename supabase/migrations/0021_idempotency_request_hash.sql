@@ -1,5 +1,5 @@
 -- ============================================================================
--- Migration 0020: idempotency_keys.request_hash
+-- Migration 0021: idempotency_keys.request_hash
 --
 -- Instruction: 2026-11-03_190_saas_builder_idempotency_request_hash_mismatch_422.md
 --
@@ -23,4 +23,4 @@ alter table idempotency_keys
   add column if not exists request_hash text;
 
 comment on column idempotency_keys.request_hash is
-  'sha256 hex of canonical JSON [namespace, pathname, sorted query, body] the key was first used with. NULL on rows written before migration 0020; NULL never matches a request hash (fail-closed, answered as 422 idempotency_mismatch).';
+  'sha256 hex of canonical JSON [namespace, pathname, sorted query, body] the key was first used with. NULL on rows written before migration 0021; NULL never matches a request hash (fail-closed, answered as 422 idempotency_mismatch).';
