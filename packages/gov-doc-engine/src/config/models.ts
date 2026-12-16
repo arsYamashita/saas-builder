@@ -12,9 +12,10 @@
  * 素通りしていた点（＝古いモデルIDを env に書いても誰も気づかないサイレント
  * 劣化ドリフトの温床）を `resolveModelFromEnv` の allowlist ガードで塞いだ。
  *
- * 既定値は ~/.claude/skills/claude-api/SKILL.md (キャッシュ日時: 2026-06-24) の
- * 「ALWAYS use claude-opus-4-8 unless the user explicitly names a different model」
- * という現行の推奨に準拠 (= MODELS.opus)。
+ * 既定値は claude-api skill (キャッシュ日時: 2026-11-03) の現行の推奨
+ * claude-opus-5-5 に準拠 (= MODELS.opus)。1つ前の既定 claude-opus-4-8 などは
+ * `@saas/llm-guard` の LEGACY_MODELS として許可したままにしてあり、環境変数に
+ * 残っていても止まらない。
  */
 
 import { MODELS, resolveModelFromEnv } from "@saas/llm-guard";
@@ -26,7 +27,7 @@ export const DEFAULT_CLAUDE_MODEL = MODELS.opus;
  * （コスト最適化のため MODELS.sonnet / MODELS.haiku 等に切り替えたい場合や、
  * 新モデルのロールアウトに追従したい場合を想定）。
  *
- * 上書き値が `@saas/llm-guard` の MODELS 定数のいずれかと一致しない場合
+ * 上書き値が `@saas/llm-guard` の MODELS か LEGACY_MODELS のいずれかと一致しない場合
  * （空文字・未知の値・`claude-sonnet-4-5` のような旧世代IDを含む）は
  * `UnknownModelError` を投げる — 黙って旧モデルにフォールバックしない。
  */

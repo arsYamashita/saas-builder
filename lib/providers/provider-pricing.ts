@@ -23,13 +23,23 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
   // Claude — 現行世代 (2026-07-06 指示書031: @saas/llm-guard MODELS 定数に対応する
   // エントリを追加。旧世代の行は履歴データ (過去の generation_run レコードに
   // 残る model 文字列) のコスト再計算のため残す — 削除しない)
+  // 2026-12-16 (指示書148): claude-api skill キャッシュ (2026-11-03) の表に合わせて更新。
+  // getModelPricing は完全一致を先に見て、次に一番長い前方一致を採るので、
+  // "claude-opus-5-5-…" が "claude-opus-5" の行に当たらない (テストで固定)。
+  "claude-opus-5-5": { inputPer1M: 4.00, outputPer1M: 20.00 },
+  "claude-sonnet-5-5": { inputPer1M: 2.00, outputPer1M: 10.00 },
+  // Haiku 5.5 は入力 100K トークンまでの料金。超えると $0.50/$2.50 になるが、
+  // この表は1段なので短い入力の料金で見積もる。
+  "claude-haiku-5-5": { inputPer1M: 0.10, outputPer1M: 0.50 },
+  "claude-opus-5": { inputPer1M: 5.00, outputPer1M: 25.00 },
   "claude-opus-4-8": { inputPer1M: 5.00, outputPer1M: 25.00 },
-  "claude-sonnet-5": { inputPer1M: 3.00, outputPer1M: 15.00 },
+  "claude-sonnet-5": { inputPer1M: 2.00, outputPer1M: 10.00 },
+  "claude-sonnet-4-6": { inputPer1M: 3.00, outputPer1M: 15.00 },
   // 旧世代 (履歴データ用に維持)
   "claude-sonnet-4-5": { inputPer1M: 3.00, outputPer1M: 15.00 },
   "claude-sonnet-4-20250514": { inputPer1M: 3.00, outputPer1M: 15.00 },
   "claude-opus-4-20250514": { inputPer1M: 15.00, outputPer1M: 75.00 },
-  "claude-haiku-4-5-20251001": { inputPer1M: 0.80, outputPer1M: 4.00 },
+  "claude-haiku-4-5-20251001": { inputPer1M: 1.00, outputPer1M: 5.00 },
   // OpenAI
   "gpt-4o": { inputPer1M: 2.50, outputPer1M: 10.00 },
   "gpt-4o-mini": { inputPer1M: 0.15, outputPer1M: 0.60 },
@@ -37,17 +47,21 @@ export const MODEL_PRICING: Record<string, ModelPricing> = {
 
 /**
  * Look up pricing for a model ID.
- * Falls back to prefix matching if exact match not found.
+ * Falls back to the longest matching prefix if exact match not found, so the
+ * result does not depend on the order of the table's keys.
  */
 export function getModelPricing(model: string): ModelPricing | null {
   if (MODEL_PRICING[model]) return MODEL_PRICING[model];
 
   // Prefix match: "gemini-2.0-flash-001" → "gemini-2.0-flash"
+  let best: string | null = null;
   for (const key of Object.keys(MODEL_PRICING)) {
-    if (model.startsWith(key)) return MODEL_PRICING[key];
+    if (model.startsWith(key) && (best === null || key.length > best.length)) {
+      best = key;
+    }
   }
 
-  return null;
+  return best === null ? null : MODEL_PRICING[best];
 }
 
 /**
