@@ -38,3 +38,11 @@ owner / admin / staff / member / affiliate_manager
 ## Production Deploy
 
 `vercel.json` の `git.deploymentEnabled.main: false`（PR #55, 2026-08-29〜）により、`main` への push では本番デプロイが自動起動しなくなった（Preview デプロイと CI は従来どおり自動実行される）。本番へ反映するには、マージ後に手動で以下のいずれかを実行する: (1) Vercel CLI がログイン済みの環境で `vercel --prod` を実行、または (2) Vercel ダッシュボード（`saas-builder` プロジェクト）の Deployments から対象コミットを選び "Promote to Production"。本番URL: https://saas-builder-cyan.vercel.app
+
+### DB の移行（supabase/migrations）
+
+本番の反映では DB の移行は流れない。新しい移行のファイルが入ったコミットを本番に出すときは、先に対象の DB へ移行をファイル名の順に適用する。番号の重なりは `supabase/migrations/__tests__/migration-numbers.test.ts` が止める（0017 の既存の2本だけは例外）。
+
+| 移行 | 先に適用しなかったときのコードの動き |
+|---|---|
+| 0020_signup_tenant_idempotent_rpc | 登録の API は前と同じ別々の insert でテナントを作る。ログイン後に所属の無い人を立て直す処理は動かず、前と同じエラーになる。適用すると登録が1つの処理にまとまり、立て直しも動く |

@@ -10,7 +10,44 @@ type SignupFlowArgs = {
   tenantName: string;
   affiliateCode?: string | null;
   visitorToken?: string | null;
+  /**
+   * "signup" は登録の API から、"recovery" はログイン後の立て直しから呼ぶ。
+   * migration 0020 の RPC がまだ無い DB で、前と同じ insert に戻すのは
+   * "signup" のときだけ (SignupTenantRpcMissingError を参照)。既定は "signup"。
+   */
+  mode?: "signup" | "recovery";
 };
+
+/**
+ * DB に RPC ensure_signup_tenant (migration 0020) がまだ無い。
+ *
+ * 立て直しの経路 ("recovery") では、前と同じ別々の insert には戻さずにこれを
+ * 投げる。ログイン後の画面は API を並べて呼ぶので、同じ人の立て直しが同時に
+ * 走ると、既存の所属の確認だけではテナントが2つできる。立て直しが無かった
+ * 前の動き (所属が無ければエラー) と同じにするため、呼び出し側はこれを受けて
+ * 立て直しをあきらめる。
+ */
+export class SignupTenantRpcMissingError extends Error {
+  constructor() {
+    super("ensure_signup_tenant is not available (migration 0020 not applied)");
+    this.name = "SignupTenantRpcMissingError";
+  }
+}
+
+/**
+ * RPC が DB に無いときの PostgREST のエラーだけを見分ける。PGRST202 は
+ * 「その名前と引数の関数が schema cache に無い」。名前も確かめ、ほかの
+ * エラー (権限、関数の中の失敗、接続) は今までどおり失敗として扱う。
+ */
+export function isSignupTenantRpcMissing(
+  error: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  return (
+    error?.code === "PGRST202" &&
+    typeof error.message === "string" &&
+    error.message.includes("ensure_signup_tenant")
+  );
+}
 
 type AdminClient = ReturnType<typeof createAdminClient>;
 
@@ -39,7 +76,13 @@ async function ensureTenantForUser(
     userId,
     tenantName,
     displayName,
-  }: { userId: string; tenantName: string; displayName: string }
+    mode,
+  }: {
+    userId: string;
+    tenantName: string;
+    displayName: string;
+    mode: "signup" | "recovery";
+  }
 ): Promise<SignupTenant> {
   const { data: existing, error: existingError } = await supabase
     .from("tenant_users")
@@ -79,6 +122,20 @@ async function ensureTenantForUser(
   );
 
   if (rpcError) {
+    if (isSignupTenantRpcMissing(rpcError)) {
+      if (mode === "recovery") {
+        throw new SignupTenantRpcMissingError();
+      }
+      // migration 0020 の前の DB。登録の API では、前と同じ別々の insert で作る。
+      console.warn(
+        "[signup] ensure_signup_tenant is missing; falling back to separate inserts until migration 0020 is applied"
+      );
+      return insertTenantWithoutRpc(supabase, {
+        userId,
+        name: resolvedName,
+        slug: tenantSlug,
+      });
+    }
     throw new Error(`Failed to create tenant: ${rpcError.message}`);
   }
 
@@ -97,6 +154,50 @@ async function ensureTenantForUser(
   };
 }
 
+/**
+ * migration 0020 の前の DB 向け。前の runSignupFlow と同じく、tenants と
+ * tenant_users を別々に insert する。途中で止まると所属の無いテナントが残る
+ * 前の弱さはそのままなので、0020 を適用するまでのつなぎにだけ使う。
+ */
+async function insertTenantWithoutRpc(
+  supabase: AdminClient,
+  { userId, name, slug }: { userId: string; name: string; slug: string }
+): Promise<SignupTenant> {
+  const { data: tenant, error: tenantError } = await supabase
+    .from("tenants")
+    .insert({
+      name,
+      slug,
+      owner_user_id: userId,
+      plan_type: "starter",
+      status: "active",
+    })
+    .select()
+    .single();
+
+  if (tenantError) {
+    throw new Error(`Failed to create tenant: ${tenantError.message}`);
+  }
+
+  const { error: membershipError } = await supabase
+    .from("tenant_users")
+    .insert({
+      tenant_id: tenant.id,
+      user_id: userId,
+      role: "owner",
+      status: "active",
+      joined_at: new Date().toISOString(),
+    });
+
+  if (membershipError) {
+    throw new Error(
+      `Failed to create tenant membership: ${membershipError.message}`
+    );
+  }
+
+  return tenant as SignupTenant;
+}
+
 export async function runSignupFlow({
   userId,
   email,
@@ -104,6 +205,7 @@ export async function runSignupFlow({
   tenantName,
   affiliateCode,
   visitorToken,
+  mode = "signup",
 }: SignupFlowArgs) {
   const supabase = createAdminClient();
 
@@ -130,6 +232,7 @@ export async function runSignupFlow({
     userId,
     tenantName,
     displayName,
+    mode,
   });
 
   if (affiliateCode) {

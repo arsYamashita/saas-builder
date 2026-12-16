@@ -1,6 +1,9 @@
 import { createAdminClient } from "@/lib/db/supabase/admin";
 import { getAuthSession } from "@/lib/auth/session";
-import { runSignupFlow } from "@/lib/auth/signup-flow";
+import {
+  runSignupFlow,
+  SignupTenantRpcMissingError,
+} from "@/lib/auth/signup-flow";
 
 /**
  * 自分でテナントを作らせないプラン (招待制など) の有無を確認した結果、
@@ -54,12 +57,21 @@ export async function getCurrentTenantForUser() {
       sessionUser.email.split("@")[0] ||
       "workspace";
 
-    await runSignupFlow({
-      userId: sessionUser.id,
-      email: sessionUser.email,
-      displayName,
-      tenantName: displayName,
-    });
+    try {
+      await runSignupFlow({
+        userId: sessionUser.id,
+        email: sessionUser.email,
+        displayName,
+        tenantName: displayName,
+        mode: "recovery",
+      });
+    } catch (recoveryError) {
+      // migration 0020 の前の DB では立て直さず、前と同じエラーにする。
+      if (recoveryError instanceof SignupTenantRpcMissingError) {
+        throw new Error("Active tenant membership not found");
+      }
+      throw recoveryError;
+    }
 
     const recovered = await findActiveMembership(sessionUser.id);
     if (recovered) {

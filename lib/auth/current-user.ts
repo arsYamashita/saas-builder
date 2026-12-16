@@ -1,6 +1,9 @@
 import { getAuthSession } from "@/lib/auth/session";
 import { createAdminClient } from "@/lib/db/supabase/admin";
-import { runSignupFlow } from "@/lib/auth/signup-flow";
+import {
+  runSignupFlow,
+  SignupTenantRpcMissingError,
+} from "@/lib/auth/signup-flow";
 import { resetStuckSteps } from "@/lib/db/step-review";
 import type { GenerationStep } from "@/types/generation-run";
 
@@ -25,12 +28,21 @@ export async function requireCurrentUser() {
   if (error?.code === "PGRST116") {
     const displayName =
       session.user.displayName || session.user.email.split("@")[0] || "workspace";
-    await runSignupFlow({
-      userId: session.user.id,
-      email: session.user.email,
-      displayName,
-      tenantName: displayName,
-    });
+    try {
+      await runSignupFlow({
+        userId: session.user.id,
+        email: session.user.email,
+        displayName,
+        tenantName: displayName,
+        mode: "recovery",
+      });
+    } catch (recoveryError) {
+      // migration 0020 の前の DB。users の行は upsert 済みなので探し直すが、
+      // テナントは作らない (所属の無い人は getCurrentTenantForUser で前と同じく止まる)。
+      if (!(recoveryError instanceof SignupTenantRpcMissingError)) {
+        throw recoveryError;
+      }
+    }
     ({ data: userRecord, error } = await fetchProfile());
   }
 

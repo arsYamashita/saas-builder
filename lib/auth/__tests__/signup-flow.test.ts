@@ -13,6 +13,8 @@ type FakeOptions = {
   delay?: () => number;
   /** true の間、ensure_signup_tenant は何も作らずに失敗する (ロールバック済みを模す)。 */
   failRpc?: boolean;
+  /** true の間、ensure_signup_tenant が DB に無い (migration 0020 の前) ように振る舞う。 */
+  rpcMissing?: boolean;
 };
 
 function createFakeDb(options: FakeOptions = {}) {
@@ -22,7 +24,12 @@ function createFakeDb(options: FakeOptions = {}) {
     tenant_users: [],
   };
   const calls = { rpc: 0, rawInsert: 0 };
-  const state = { failRpc: options.failRpc ?? false };
+  const state = {
+    failRpc: options.failRpc ?? false,
+    rpcMissing: options.rpcMissing ?? false,
+    /** rpcMissing のときに RPC が返すエラー。既定は PostgREST の実際の形。 */
+    rpcError: null as { code: string; message: string } | null,
+  };
   let seq = 0;
 
   const wait = async () => {
@@ -59,10 +66,21 @@ function createFakeDb(options: FakeOptions = {}) {
             }),
           };
         },
-        // 素の insert は禁止。呼ばれたら数えて、試験で 0 件を確認する。
-        insert() {
+        // 素の insert は、RPC の無い DB (rpcMissing) のときだけ許す。
+        // それ以外で呼ばれたら数えて、試験で 0 件を確認する。
+        insert(values: Row) {
           calls.rawInsert += 1;
-          throw new Error(`raw insert into ${table} is not allowed`);
+          if (!state.rpcMissing) {
+            throw new Error(`raw insert into ${table} is not allowed`);
+          }
+          seq += 1;
+          const row = { id: `${table}-${seq}`, ...values };
+          tables[table].push(row);
+          const result = { data: row, error: null };
+          return {
+            select: () => ({ single: async () => result }),
+            then: (resolve: (v: typeof result) => unknown) => resolve(result),
+          };
         },
         select() {
           const filters: Record<string, unknown> = {};
@@ -104,6 +122,16 @@ function createFakeDb(options: FakeOptions = {}) {
       calls.rpc += 1;
       if (name !== "ensure_signup_tenant") {
         return { data: null, error: { message: "unknown rpc" } };
+      }
+      if (state.rpcMissing) {
+        return {
+          data: null,
+          error: state.rpcError ?? {
+            code: "PGRST202",
+            message:
+              "Could not find the function public.ensure_signup_tenant(p_name, p_slug, p_user_id) in the schema cache",
+          },
+        };
       }
       if (state.failRpc) {
         return { data: null, error: { message: "tenant creation failed" } };
@@ -310,6 +338,66 @@ describe("users 行なしで中断した人の立て直し (入口は requireCur
     const before = db.calls.rpc;
     await requireCurrentUser();
     expect(db.calls.rpc).toBe(before);
+  });
+});
+
+describe("migration 0020 の前の DB (RPC ensure_signup_tenant が無い)", () => {
+  beforeEach(() => {
+    db.state.rpcMissing = true;
+  });
+
+  it("登録の API は前と同じ別々の insert でテナントと所属を1つずつ作る", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await runSignupFlow(signupArgs);
+
+    expect(db.tables.tenants).toHaveLength(1);
+    expect(db.tables.tenant_users).toHaveLength(1);
+    expect(db.tables.tenant_users[0]).toMatchObject({
+      tenant_id: result.tenant.id,
+      user_id: "user-1",
+      role: "owner",
+      status: "active",
+    });
+    expect(db.calls.rawInsert).toBe(2);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("所属がすでにあれば、送り直しても insert しない", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await runSignupFlow(signupArgs);
+    await runSignupFlow(signupArgs);
+    expect(db.tables.tenants).toHaveLength(1);
+    expect(db.calls.rawInsert).toBe(2);
+    vi.restoreAllMocks();
+  });
+
+  it("所属の無い人の立て直しはせず、前と同じエラーにする (同時の立て直しで二重に作らない)", async () => {
+    await expect(getCurrentTenantForUser()).rejects.toThrow(
+      "Active tenant membership not found"
+    );
+    expect(db.tables.tenants).toHaveLength(0);
+    expect(db.calls.rawInsert).toBe(0);
+  });
+
+  it("users 行の無い人は users 行だけを作り、テナントは作らない", async () => {
+    const user = await requireCurrentUser();
+    expect(user.id).toBe("user-1");
+    expect(db.tables.users).toHaveLength(1);
+    expect(db.tables.tenants).toHaveLength(0);
+    expect(db.calls.rawInsert).toBe(0);
+  });
+
+  it("名前の違う関数の PGRST202 や、ほかのエラーでは insert に戻らない", async () => {
+    db.state.rpcError = {
+      code: "PGRST202",
+      message: "Could not find the function public.other_function() in the schema cache",
+    };
+    await expect(runSignupFlow(signupArgs)).rejects.toThrow(/Failed to create tenant/);
+    db.state.rpcError = { code: "42501", message: "permission denied for function ensure_signup_tenant" };
+    await expect(runSignupFlow(signupArgs)).rejects.toThrow(/Failed to create tenant/);
+    expect(db.calls.rawInsert).toBe(0);
+    expect(db.tables.tenants).toHaveLength(0);
   });
 });
 
