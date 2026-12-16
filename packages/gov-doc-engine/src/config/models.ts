@@ -28,8 +28,9 @@ export const DEFAULT_CLAUDE_MODEL = MODELS.opus;
  * 新モデルのロールアウトに追従したい場合を想定）。
  *
  * 上書き値が `@saas/llm-guard` の MODELS か LEGACY_MODELS のいずれかと一致しない場合
- * （空文字・未知の値・`claude-sonnet-4-5` のような旧世代IDを含む）は
- * `UnknownModelError` を投げる — 黙って旧モデルにフォールバックしない。
+ * （未知の値や `claude-sonnet-4-5` のような旧世代IDを含む）は `UnknownModelError`
+ * を投げる — 黙って旧モデルにフォールバックしない。空文字や空白だけのときは
+ * 上書きなしとして DEFAULT_CLAUDE_MODEL を使う。
  */
 export function resolveClaudeModel(env: Record<string, string | undefined> = process.env): string {
   return resolveModelFromEnv(env.GOV_DOC_ENGINE_CLAUDE_MODEL, DEFAULT_CLAUDE_MODEL);
