@@ -38,10 +38,14 @@ jobs:
     name: Template Security Baseline
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: '22.23.4'
           cache: npm
+
+      - name: Verify Node.js >= 22.23.4
+        run: |
+          node -e "const [a,b,c]=process.versions.node.split('.').map(Number); if(a!==22||b<23||(b===23&&c<4)){console.error('Node.js 22.23.4 以上が必要です: '+process.version); process.exit(1)}"
       - run: npm ci
       - run: npm run security:baseline

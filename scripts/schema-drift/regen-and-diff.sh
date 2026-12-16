@@ -171,7 +171,13 @@ run_one_target() {
   echo "[regen-and-diff:${label}] running \`supabase gen types typescript\` ..."
   local generated_tmp
   generated_tmp="$(mktemp)"
-  if ! npx --yes supabase@latest gen types typescript --db-url "$db_url" --schema public >"$generated_tmp" 2>"$generated_tmp.err"; then
+  # supabase CLI のバージョンを固定する。@latest だと CLI の更新で出力が変わり、
+  # マイグレーションが同じでも差分が出る。2.118.0 以降は TLS を必須にし、
+  # 整形をやめ、ComputedFields などの型を足した。3.x は TLS の警告を標準出力に混ぜる。
+  # コミット済みの snapshot（database.generated.ts）は 2.115.0 の出力と一致する。
+  # 上げるときは snapshot を新しい CLI で作り直し、同じコミットで更新する。
+  local supabase_cli_version="${SCHEMA_DRIFT_SUPABASE_CLI_VERSION:-2.115.0}"
+  if ! npx --yes "supabase@${supabase_cli_version}" gen types typescript --db-url "$db_url" --schema public >"$generated_tmp" 2>"$generated_tmp.err"; then
     echo "[regen-and-diff:${label}] WARNING: \`supabase gen types typescript\` failed — see docs/schema-drift-guide.md, this job is informational (continue-on-error) precisely because of this class of environment issue." >&2
     cat "$generated_tmp.err" >&2
     rm -f "$generated_tmp" "$generated_tmp.err"

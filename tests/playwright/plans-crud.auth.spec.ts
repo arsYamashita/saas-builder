@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { uniqueName, hasAuthCredentials } from "./helpers/test-data";
+import { waitForHydration } from "./helpers/hydration";
 
 /**
  * Plans CRUD tests (authenticated).
@@ -36,7 +37,8 @@ test.describe.serial("Plans CRUD flow", () => {
 
   test("2. navigate to new plan form", async ({ page }) => {
     await page.goto("/plans");
-    await page.getByRole("link", { name: /新規プラン/i }).click();
+    // 一覧が空だと見出し横とプレースホルダの2か所に同名のリンクが出るため first() で固定
+    await page.getByRole("link", { name: /新規プラン/i }).first().click();
     await expect(page).toHaveURL(/\/plans\/new/);
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
   });
@@ -44,9 +46,12 @@ test.describe.serial("Plans CRUD flow", () => {
   test("3. create a new plan", async ({ page }) => {
     await page.goto("/plans/new");
     await expect(page.locator("form")).toBeVisible({ timeout: 10000 });
+    // hydration の前に入力すると、最初の再描画で値が消える（helpers/hydration.ts）
+    const form = page.locator("form");
+    await waitForHydration(form.getByRole("textbox").first());
 
-    await page.getByRole("textbox").first().fill(testPlanName);
-    await page.getByRole("textbox").nth(1).fill("E2E test plan description");
+    await form.getByRole("textbox").first().fill(testPlanName);
+    await form.getByRole("textbox").nth(1).fill("E2E test plan description");
     await page.getByRole("button", { name: "作成する" }).click();
 
     await expect(page).toHaveURL(/\/plans$/, { timeout: 15000 });
