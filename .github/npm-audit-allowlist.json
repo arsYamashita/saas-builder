@@ -1,0 +1,4 @@
+{
+  "_comment": "npm-audit-gate.mjs が期限まで警告にとどめる勧告。期限が過ぎると CI が失敗する。項目を足すときは reason と expires を必ず書く。",
+  "entries": []
+}

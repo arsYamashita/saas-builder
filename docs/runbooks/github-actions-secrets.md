@@ -2,6 +2,11 @@
 
 CI パイプライン（`.github/workflows/ci.yml`）を安定稼働させるために必要な Secrets の一覧と設定方法。
 
+> 2026-12-13 の変更: Playwright スモーク試験は、ジョブの中で Docker 上にローカルの Supabase を起動して動かす。
+> `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY` / `TEST_USER_EMAIL` / `TEST_USER_PASSWORD` は
+> `scripts/ci/local-supabase-up.sh` が `GITHUB_ENV` に書くので、Secrets は不要になった。
+> 下の表は、実在の Supabase プロジェクトにつなぐ構成へ戻す場合の参考として残す。
+
 ---
 
 ## 必要な Secrets 一覧
@@ -158,14 +163,14 @@ Supabase 接続情報（`.env.local`）が必要。
      └────────┬────────┘
               │
      ┌────────▼────────┐
-     │   playwright    │  ← Supabase secrets 必要
-     │  (smoke tests)  │  ← TEST_USER_* 推奨
+     │   playwright    │  ← ローカル Supabase を
+     │  (smoke tests)  │     ジョブ内で起動
      └─────────────────┘
 ```
 
 - **typecheck**: Secrets 不要（型チェックのみ）
 - **unit-tests**: Secrets 不要（モックベース）
-- **playwright**: Supabase secrets **必須**、TEST_USER_* は推奨（なくても非認証テストは動作）
+- **playwright**: Secrets 不要（ローカル Supabase をジョブ内で起動し、テストユーザーも作る）
 
 ---
 
@@ -173,8 +178,8 @@ Supabase 接続情報（`.env.local`）が必要。
 
 | 症状 | 原因 | 対処 |
 |---|---|---|
-| Playwright ジョブで Next.js 起動失敗 | Supabase secrets 未設定 | 上記 3 つの Supabase secrets を設定 |
-| 認証テストが全スキップ | TEST_USER_* 未設定 | TEST_USER_EMAIL / TEST_USER_PASSWORD を設定 |
-| 認証テスト失敗（ログインできない） | テストユーザー未作成 or メール未確認 | Supabase Dashboard で確認 |
-| typecheck / unit-tests は pass するが playwright だけ fail | Supabase 接続不可 | secrets の値が正しいか、Supabase プロジェクトがアクティブか確認 |
+| Playwright ジョブで Next.js 起動失敗 | ローカル Supabase の起動に失敗 | 「Start local Supabase」手順のログを確認（Docker イメージの取得失敗、migration の SQL エラーなど） |
+| 認証テストが全スキップ | `TEST_USER_*` が環境に渡っていない | `scripts/ci/local-supabase-up.sh` が `GITHUB_ENV` に書けているか確認 |
+| 認証テスト失敗（ログインできない） | テストユーザーの作成に失敗 | 同スクリプトの「テストユーザーを作成」のログを確認 |
+| typecheck / unit-tests は pass するが playwright だけ fail | ローカル Supabase の起動か migration の失敗 | 上と同じ |
 | `Error: page.goto: net::ERR_CONNECTION_REFUSED` | dev server 未起動 | CI では `webServer` が自動起動するはず。ローカルなら `npm run dev` を先に起動 |

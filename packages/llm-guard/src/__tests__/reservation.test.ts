@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  ReservationAlreadySettledError,
   applyReservation,
   reservationAdjustment,
   InMemoryTenantUsageGuard,
@@ -229,5 +230,45 @@ describe("yyyyMM / yyyyMMdd — スコープキーのフォーマット", () => 
     expect(yyyyMM(new Date("2026-07-06T23:59:59Z"))).toBe("2026-07");
     expect(yyyyMMdd(new Date("2026-07-06T23:59:59Z"))).toBe("2026-07-06");
     expect(yyyyMM(new Date("2026-01-06T00:00:00Z"))).toBe("2026-01");
+  });
+});
+
+// 同じ予約を二度精算すると、ほかの予約の使用量まで減らせていた（PR #73 の Codex P2）
+describe("InMemoryTenantUsageGuard — 同じ予約の二重精算", () => {
+  async function twoReservations() {
+    const guard = new InMemoryTenantUsageGuard(1_000_000, { dailyTokenLimit: 100_000 });
+    const other = await guard.reserve("t1", 5000);
+    const mine = await guard.reserve("t1", 5000);
+    if (!other || !mine) throw new Error("setup reserve failed");
+    return { guard, mine };
+  }
+
+  it("release を二度呼ぶと2回目は ReservationAlreadySettledError で、ほかの予約分は残る", async () => {
+    const { guard, mine } = await twoReservations();
+    await guard.release(mine);
+    await expect(guard.release(mine)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(guard.getMonthlyUsed("t1")).toBe(5000);
+    expect(guard.getDailyUsed("t1")).toBe(5000);
+  });
+
+  it("finalize のあとの release も2回目の精算として断る", async () => {
+    const { guard, mine } = await twoReservations();
+    await guard.finalize(mine, 1000);
+    await expect(guard.release(mine)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(guard.getMonthlyUsed("t1")).toBe(6000);
+  });
+
+  it("finalize を二度呼んでも差分は1回だけ当たる", async () => {
+    const { guard, mine } = await twoReservations();
+    await guard.finalize(mine, 1000);
+    await expect(guard.finalize(mine, 0)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(guard.getMonthlyUsed("t1")).toBe(6000);
+  });
+
+  it("見込みと同じ実測の finalize（差分0）でも精算済みになる", async () => {
+    const { guard, mine } = await twoReservations();
+    await guard.finalize(mine, 5000);
+    await expect(guard.release(mine)).rejects.toBeInstanceOf(ReservationAlreadySettledError);
+    expect(guard.getMonthlyUsed("t1")).toBe(10000);
   });
 });

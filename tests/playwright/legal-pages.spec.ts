@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { waitForHydration } from "./helpers/hydration";
 
 test.describe("Privacy Policy page", () => {
   test("loads and displays heading", async ({ page }) => {
@@ -69,6 +70,8 @@ test.describe("Contact page", () => {
 
   test("can fill and submit form, shows success message", async ({ page }) => {
     await page.goto("/contact");
+    // hydration の前に入力すると、最初の再描画で値が消える（helpers/hydration.ts）
+    await waitForHydration(page.locator("#name"));
 
     // Fill out the form
     await page.locator("#name").fill("テスト太郎");

@@ -38,7 +38,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="ja" className={inter.variable}>
+    // Next 16 は、html に scroll-behavior: smooth があっても、ページ移動のときに
+    // 一時的に止めることをしなくなった。data-scroll-behavior="smooth" を付けると、
+    // Next 15 までと同じく、ページ移動のときだけ滑らかなスクロールを止める。
+    <html lang="ja" className={inter.variable} data-scroll-behavior="smooth">
       <body className={`${inter.className} antialiased`}>
         <JsonLd />
         {children}
