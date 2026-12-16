@@ -32,6 +32,8 @@ export {
   releaseSubscriptionCheckoutSlot,
   releaseSubscriptionCheckoutSlotForUser,
   SubscriptionConflictError,
+  CheckoutPayloadMismatchError,
+  isPayloadHashReserveMissing,
   createBillingProductAndPrice,
   BillingCatalogWriteError,
 } from "@saas/payments";

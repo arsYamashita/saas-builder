@@ -22,6 +22,8 @@ export {
   releaseSubscriptionCheckoutSlot,
   releaseSubscriptionCheckoutSlotForUser,
   SubscriptionConflictError,
+  CheckoutPayloadMismatchError,
+  isPayloadHashReserveMissing,
   CONFLICTING_SUBSCRIPTION_STATUSES,
   DEFAULT_CHECKOUT_RESERVATION_TTL_SECONDS,
   type SubscriptionConflictCheckClient,

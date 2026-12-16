@@ -33,7 +33,13 @@ export default function BillingPage() {
   // Session, no duplicate charge). A fresh page visit mints a new id,
   // which is what makes a genuinely new purchase attempt distinct.
   // See [[stripe_checkout_idempotency_key_missing]].
-  const [attemptId] = useState(() => crypto.randomUUID());
+  // When the server answers 409 because this attempt was already used for a
+  // different payload (CHECKOUT_PAYLOAD_MISMATCH) or Stripe rejected the
+  // reused key (checkout_retry_required), a new id is minted so the next
+  // click is a new attempt instead of hitting the same 409 forever. The
+  // server's reservation still blocks a second checkout while the earlier
+  // one is open (SUBSCRIPTION_CONFLICT, 30 minutes at most).
+  const [attemptId, setAttemptId] = useState(() => crypto.randomUUID());
 
   useEffect(() => {
     const run = async () => {
@@ -65,7 +71,14 @@ export default function BillingPage() {
       const json = await res.json();
 
       if (!res.ok) {
-        alert(json.error || "チェックアウトに失敗しました");
+        if (
+          res.status === 409 &&
+          (json.code === "CHECKOUT_PAYLOAD_MISMATCH" ||
+            json.error === "checkout_retry_required")
+        ) {
+          setAttemptId(crypto.randomUUID());
+        }
+        alert(json.message || json.error || "チェックアウトに失敗しました");
         return;
       }
 

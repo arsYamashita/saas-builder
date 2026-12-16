@@ -337,7 +337,7 @@ describe("POST /api/billing/checkout", () => {
       );
     });
 
-    it("returns 409 checkout_retry_required and logs (without key or email) on a Stripe idempotency_error, and still releases the reservation", async () => {
+    it("returns 409 checkout_retry_required and logs (without key or email) on a Stripe idempotency_error, and keeps the reservation of the earlier session", async () => {
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const client = makeAdminClient();
       mockCreateAdminClient.mockReturnValue(client);
@@ -357,9 +357,12 @@ describe("POST /api/billing/checkout", () => {
         error: "checkout_retry_required",
         message: "もう一度お試しください",
       });
-      expect(client.rpc).toHaveBeenCalledWith("release_subscription_checkout_slot", {
-        p_reservation_id: "reservation-1",
-      });
+      // An earlier request already created a session with this key; its
+      // reservation must stay so no other attempt can start a second one.
+      expect(client.rpc).not.toHaveBeenCalledWith(
+        "release_subscription_checkout_slot",
+        expect.anything()
+      );
       const logged = errorSpy.mock.calls.find(
         (c) => c[0] === "[billing/checkout] stripe idempotency_error"
       );
@@ -381,26 +384,48 @@ describe("POST /api/billing/checkout", () => {
   describe("double-subscription guard still holds when the key changes (196)", () => {
     /**
      * Stateful stand-in for the reserve/release SQL functions in
-     * supabase/migrations/0019_subscription_checkout_reservations.sql
-     * (one live reservation per tenant+user; same non-null attempt_id gets
-     * the same reservation back; other attempts or an active subscription
-     * raise SUBSCRIPTION_CONFLICT).
+     * supabase/migrations/0019_subscription_checkout_reservations.sql and
+     * 0022_checkout_reservation_payload_hash.sql (one live reservation per
+     * tenant+user; same non-null attempt_id AND the same payload hash gets
+     * the same reservation back; same attempt with a different hash raises
+     * CHECKOUT_PAYLOAD_MISMATCH; other attempts or an active subscription
+     * raise SUBSCRIPTION_CONFLICT). `without0022` answers the 5-argument
+     * call like PostgREST does when only the 0019 function exists.
      */
-    function makeStatefulClient(opts: { activeSubscription?: boolean } = {}) {
-      let live: { id: string; attempt: string | null } | null = null;
+    function makeStatefulClient(
+      opts: {
+        activeSubscription?: boolean;
+        without0022?: boolean;
+        existing?: { attempt: string; hash: string | null };
+      } = {}
+    ) {
+      let live: { id: string; attempt: string | null; hash: string | null } | null =
+        opts.existing ? { id: "reservation-old", ...opts.existing } : null;
       let n = 0;
       const rpc = vi.fn(async (fn: string, args: any) => {
         if (fn === "reserve_subscription_checkout_slot") {
+          if (opts.without0022 && "p_payload_hash" in args) {
+            return {
+              data: null,
+              error: {
+                code: "PGRST202",
+                message:
+                  "Could not find the function public.reserve_subscription_checkout_slot(p_attempt_id, p_payload_hash, p_tenant_id, p_ttl_seconds, p_user_id) in the schema cache",
+              },
+            };
+          }
+          const hash = args.p_payload_hash ?? null;
           if (live) {
             if (args.p_attempt_id !== null && live.attempt === args.p_attempt_id) {
-              return { data: live.id, error: null };
+              if (live.hash === hash) return { data: live.id, error: null };
+              return { data: null, error: { message: "CHECKOUT_PAYLOAD_MISMATCH" } };
             }
             return { data: null, error: { message: "SUBSCRIPTION_CONFLICT" } };
           }
           if (opts.activeSubscription) {
             return { data: null, error: { message: "SUBSCRIPTION_CONFLICT" } };
           }
-          live = { id: `reservation-${++n}`, attempt: args.p_attempt_id };
+          live = { id: `reservation-${++n}`, attempt: args.p_attempt_id, hash };
           return { data: live.id, error: null };
         }
         if (fn === "release_subscription_checkout_slot") {
@@ -442,24 +467,60 @@ describe("POST /api/billing/checkout", () => {
       expect(mockSessionsCreate).not.toHaveBeenCalled();
     });
 
-    it("KNOWN GAP (documented, not fixed here): the same attempt with a changed payload shares one reservation and can create a second Checkout Session", async () => {
-      mockCreateAdminClient.mockReturnValue(makeStatefulClient());
-      await POST(makeRequest(body));
-
+    function referralCookie() {
       mockGetAffiliateTracking.mockResolvedValue({
         affiliateCode: "CODE1",
         visitorToken: "visitor-1",
       });
       mockFindAffiliateByCode.mockResolvedValue({ id: "aff-1" } as any);
       mockFindOrCreateReferral.mockResolvedValue({ id: "ref-1" } as any);
+    }
+
+    it("the same attempt with a changed payload is refused with 409 before Stripe, and the live reservation is kept", async () => {
+      const client = makeStatefulClient();
+      mockCreateAdminClient.mockReturnValue(client);
+      expect((await POST(makeRequest(body))).status).toBe(200);
+
+      referralCookie();
       const res = await POST(makeRequest(body));
 
-      // 0019 treats the same attempt_id as a retry and hands back the same
-      // reservation, so the reservation does not stop this second session.
-      expect(res.status).toBe(200);
-      expect(mockSessionsCreate).toHaveBeenCalledTimes(2);
+      expect(res.status).toBe(409);
+      expect((await res.json()).code).toBe("CHECKOUT_PAYLOAD_MISMATCH");
+      expect(mockSessionsCreate).toHaveBeenCalledTimes(1);
+      expect(client.rpc).not.toHaveBeenCalledWith(
+        "release_subscription_checkout_slot",
+        expect.anything()
+      );
+
+      // The earlier attempt is still the live one: an identical retry of it
+      // still reaches Stripe with the same key (replay, not a new session).
+      mockGetAffiliateTracking.mockResolvedValue({ affiliateCode: null, visitorToken: null } as any);
+      expect((await POST(makeRequest(body))).status).toBe(200);
       const keys = sentKeys();
-      expect(keys[0]).not.toBe(keys[1]);
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0]);
+    });
+
+    it("a reservation written before migration 0022 (no hash) refuses the same attempt with a hash (fail-closed)", async () => {
+      mockCreateAdminClient.mockReturnValue(
+        makeStatefulClient({ existing: { attempt: "attempt-abc", hash: null } })
+      );
+      const res = await POST(makeRequest(body));
+      expect(res.status).toBe(409);
+      expect((await res.json()).code).toBe("CHECKOUT_PAYLOAD_MISMATCH");
+      expect(mockSessionsCreate).not.toHaveBeenCalled();
+    });
+
+    it("without migration 0022 the reservation falls back to 0019 and the key keeps the previous form (no payload hash)", async () => {
+      const client = makeStatefulClient({ without0022: true });
+      mockCreateAdminClient.mockReturnValue(client);
+      const res = await POST(makeRequest(body));
+      expect(res.status).toBe(200);
+      expect(sentKeys()[0]).toBe("checkout:user-1:plan-1:attempt-abc");
+      const reserveCalls = client.rpc.mock.calls.filter(
+        ([fn]: [string]) => fn === "reserve_subscription_checkout_slot"
+      );
+      expect(reserveCalls).toHaveLength(2);
     });
   });
 });
