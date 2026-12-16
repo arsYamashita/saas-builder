@@ -31,6 +31,10 @@ function createFakeDb(options: FakeOptions = {}) {
     rpcError: null as { code: string; message: string } | null,
     /** 状態を問わない所属の確認の直前に1回だけ呼ぶ (同時の立て直しの割り込みを模す)。 */
     beforeAnyMembershipCheck: null as null | (() => void),
+    /** requireTenantUser の .single() に返す DB エラー。 */
+    membershipReadError: null as null | { code: string; message: string },
+    /** users の upsert に1回だけ返すエラー (同時の登録の 23505 を模す)。 */
+    usersUpsertErrorOnce: null as null | { code: string; message: string },
   };
   let seq = 0;
 
@@ -58,6 +62,11 @@ function createFakeDb(options: FakeOptions = {}) {
         upsert(values: Row, opts?: { ignoreDuplicates?: boolean }) {
           const apply = async () => {
             await wait();
+            if (table === "users" && state.usersUpsertErrorOnce) {
+              const err = state.usersUpsertErrorOnce;
+              state.usersUpsertErrorOnce = null;
+              return { data: null, error: err };
+            }
             const i = tables[table].findIndex((r) => r.id === values.id);
             if (i >= 0) {
               if (!opts?.ignoreDuplicates) tables[table][i] = { ...tables[table][i], ...values };
@@ -100,6 +109,9 @@ function createFakeDb(options: FakeOptions = {}) {
             single: async () => {
               await wait();
               if (table === "tenant_users") {
+                if (state.membershipReadError) {
+                  return { data: null, error: state.membershipReadError };
+                }
                 const m = activeMembership(String(filters.user_id));
                 return m
                   ? { data: { tenant_id: m.tenant_id }, error: null }
@@ -486,6 +498,45 @@ describe("立て直しの対象と範囲", () => {
     expect(findOrCreateReferral).toHaveBeenCalledTimes(1);
   });
 
+  it("紹介は、同時の登録でも関数がテナントを作った1回だけ記録する", async () => {
+    const { findOrCreateReferral } = await import("@/lib/affiliate/find-or-create-referral");
+    vi.mocked(findOrCreateReferral).mockClear();
+    db = createFakeDb({ delay: () => 1 });
+    await Promise.all([
+      runSignupFlow({ ...signupArgs, affiliateCode: "AFF" }),
+      runSignupFlow({ ...signupArgs, affiliateCode: "AFF" }),
+      runSignupFlow({ ...signupArgs, affiliateCode: "AFF" }),
+    ]);
+    expect(db.tables.tenants).toHaveLength(1);
+    expect(findOrCreateReferral).toHaveBeenCalledTimes(1);
+  });
+
+  it("users の作成が email の一意制約 (23505) に当たっても、同じ id の行があれば続ける", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "U" });
+    db.state.usersUpsertErrorOnce = { code: "23505", message: 'duplicate key value violates unique constraint "users_email_key"' };
+    const r = await runSignupFlow(signupArgs);
+    expect(r.user).toMatchObject({ id: "user-1" });
+  });
+
+  it("23505 で同じ id の行が無い (別の人の email) ときは失敗にする", async () => {
+    db.state.usersUpsertErrorOnce = { code: "23505", message: 'duplicate key value violates unique constraint "users_email_key"' };
+    await expect(runSignupFlow(signupArgs)).rejects.toThrow(/Failed to upsert user profile/);
+    expect(db.tables.tenants).toHaveLength(0);
+  });
+
+  it("登録でも、すでにある users の行を上書きしない", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "Saved", auth_provider: "google" });
+    await runSignupFlow(signupArgs);
+    expect(db.tables.users[0]).toMatchObject({ display_name: "Saved", auth_provider: "google" });
+  });
+
+  it("requireTenantUser は 0 行以外の DB エラーで立て直さずに投げる", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One" });
+    db.state.membershipReadError = { code: "57014", message: "canceling statement due to statement timeout" };
+    await expect(requireTenantUser()).rejects.toThrow(/Failed to fetch tenant membership/);
+    expect(db.calls.rpc).toBe(0);
+  });
+
   it("立て直しは本人が保存した表示名を上書きしない", async () => {
     db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One", auth_provider: "google" });
 
@@ -591,8 +642,9 @@ describe("(c) 応答の遅い Supabase でも maxDuration の内側で通る", (
 
     expect(res.status).toBe(201);
     expect(db.tables.tenants).toHaveLength(1);
-    // signUp 1 + upsert 1 + 所属確認 1 + RPC 1 + affiliate 1 + referral 3 + signIn 1 = 9 回 x 7 秒
-    expect(elapsedMs).toBe(63_000);
+    // signUp 1 + users の作成と読み直し 2 + 所属確認 1 + RPC 1 + affiliate 1
+    // + referral 3 + signIn 1 = 10 回 x 7 秒
+    expect(elapsedMs).toBe(70_000);
     expect(elapsedMs).toBeLessThan(maxDuration * 1000);
   });
 

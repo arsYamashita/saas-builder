@@ -63,14 +63,23 @@ export async function requireTenantUser() {
       .limit(1)
       .single();
 
-  let { data: tenantUser } = await fetchMembership();
+  // 0 行 (PGRST116) 以外のエラーは DB の障害なので、立て直しに入らずそのまま投げる。
+  const readMembership = async () => {
+    const { data, error } = await fetchMembership();
+    if (error && error.code !== "PGRST116") {
+      throw new Error(`Failed to fetch tenant membership: ${error.message}`);
+    }
+    return data;
+  };
+
+  let tenantUser = await readMembership();
 
   // users の行はあるが所属が無い人 (users の upsert のあとで登録が止まった人) も、
   // getCurrentTenantForUser と同じく 1 回だけ立て直す。
   // 立て直しを試さなかったときも探し直す (同時に走った別の立て直しが作っていることがある)。
   if (!tenantUser) {
     await recoverInterruptedSignup(user);
-    ({ data: tenantUser } = await fetchMembership());
+    tenantUser = await readMembership();
   }
 
   if (!tenantUser) {

@@ -219,7 +219,9 @@ async function insertProfileIfMissing(
   const { error: insertError } = await supabase
     .from("users")
     .upsert(profile, { onConflict: "id", ignoreDuplicates: true });
-  if (insertError) {
+  // 同じ人の登録が同時に走ると、id より先に email の一意制約 (users_email_key)
+  // で 23505 になることがある。そのときは読み直し、行が無ければ失敗にする。
+  if (insertError && (insertError as { code?: string }).code !== "23505") {
     return { data: null, error: insertError };
   }
   return supabase.from("users").select("*").eq("id", profile.id).single();
@@ -293,16 +295,13 @@ export async function runSignupFlow({
     updated_at: new Date().toISOString(),
   };
 
-  // 登録では入力で users を作り直す。立て直しでは行が無いときだけ作り、
-  // 本人が前に保存した表示名などを上書きしない。
-  const { data: userRecord, error: userError } =
-    mode === "recovery"
-      ? await insertProfileIfMissing(supabase, profile)
-      : await supabase
-          .from("users")
-          .upsert(profile, { onConflict: "id" })
-          .select()
-          .single();
+  // users の行は、無いときだけ作る。登録の API はパスワードを確かめる前に
+  // ここを通るので、すでにある行 (別の経路で作った人や、登録を送り直した人) の
+  // 表示名などを上書きしない。立て直しでも同じ。
+  const { data: userRecord, error: userError } = await insertProfileIfMissing(
+    supabase,
+    profile
+  );
 
   if (userError) {
     throw new Error(`Failed to upsert user profile: ${userError.message}`);

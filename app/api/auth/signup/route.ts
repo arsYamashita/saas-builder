@@ -8,12 +8,13 @@ import { parseJsonBody } from "@/lib/api/errors";
 /**
  * このルートは 1 リクエストの中で次を順に待つ。
  *   1. supabase.auth.signUp                                  (1 回)
- *   2. runSignupFlow                                         (最大 7 回)
- *      users upsert, 所属の確認, ensure_signup_tenant RPC,
+ *   2. runSignupFlow                                         (最大 8 回)
+ *      users の行の作成 (無いときだけ) と読み直し, 所属の確認,
+ *      ensure_signup_tenant RPC,
  *      紹介コードがあれば affiliate 検索と referral の確認・作成(最大 4 回)
  *   3. supabase.auth.signInWithPassword                      (1 回)
- * 合計で最大 9 回。Supabase の応答が遅い時間帯を 1 回 7 秒と見ると、
- * 最悪で 63 秒かかる。maxDuration はこれより長い 90 秒にして、途中で
+ * 合計で最大 10 回。Supabase の応答が遅い時間帯を 1 回 7 秒と見ると、
+ * 最悪で 70 秒かかる。maxDuration はこれより長い 90 秒にして、途中で
  * プラットフォームに打ち切られ「認証ユーザーだけ残る」状態になるのを避ける。
  * 値を変えるときは、この見積もりと lib/auth/__tests__/signup-flow.test.ts の
  * 遅延試験も合わせて見直すこと。
