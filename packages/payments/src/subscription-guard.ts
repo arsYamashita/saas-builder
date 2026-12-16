@@ -152,8 +152,12 @@ export interface SubscriptionReservationClient {
       p_user_id: string;
       p_attempt_id: string | null;
       p_ttl_seconds: number;
+      p_payload_hash?: string | null;
     }
-  ): PromiseLike<{ data: string | null; error: { message: string } | null }>;
+  ): PromiseLike<{
+    data: string | null;
+    error: { message: string; code?: string; hint?: string | null } | null;
+  }>;
   rpc(
     fn: "release_subscription_checkout_slot",
     args: { p_reservation_id: string }
@@ -166,6 +170,41 @@ export interface SubscriptionReservationClient {
 
 function isConflictError(error: { message: string } | null): boolean {
   return Boolean(error && error.message.includes("SUBSCRIPTION_CONFLICT"));
+}
+
+function isPayloadMismatchError(error: { message: string } | null): boolean {
+  return Boolean(error && error.message.includes("CHECKOUT_PAYLOAD_MISMATCH"));
+}
+
+/**
+ * The same attempt_id already holds a live reservation that was made for a
+ * different Checkout payload (migration 0022). Answer 409 without calling
+ * Stripe and WITHOUT releasing the reservation: it belongs to the earlier
+ * request, whose Checkout Session may still be open.
+ */
+export class CheckoutPayloadMismatchError extends Error {
+  constructor() {
+    super("The same checkout attempt was already started with a different payload");
+    this.name = "CheckoutPayloadMismatchError";
+  }
+}
+
+/**
+ * PostgREST's answer when the 5-argument reserve function of migration 0022
+ * does not exist yet (only the 0019 function). Only this exact answer means
+ * "migration 0022 not applied"; anything else is a real error.
+ */
+export function isPayloadHashReserveMissing(
+  error: { code?: unknown; message?: unknown } | null | undefined
+): boolean {
+  return (
+    error?.code === "PGRST202" &&
+    typeof error.message === "string" &&
+    error.message.startsWith(
+      "Could not find the function public.reserve_subscription_checkout_slot("
+    ) &&
+    error.message.includes("p_payload_hash")
+  );
 }
 
 /**
@@ -192,6 +231,14 @@ function isConflictError(error: { message: string } | null): boolean {
  * idempotency-key replay work for a lost-response retry instead of this
  * guard rejecting it with 409 before it ever reaches Stripe (Codex review
  * round 2 finding on PR #60).
+ *
+ * Pass `payloadHash` (`hashPayload` of the exact Checkout params) as well:
+ * the same attemptId with a DIFFERENT payload then throws
+ * `CheckoutPayloadMismatchError` instead of handing the reservation back,
+ * because the Stripe key changes with the payload and a second Checkout
+ * Session would be created (migration 0022). `payloadHashChecked` is false
+ * when the database does not have migration 0022 yet; the caller must then
+ * leave the hash out of the Stripe key.
  */
 export async function reserveSubscriptionCheckoutSlot(
   supabase: SubscriptionReservationClient,
@@ -200,19 +247,36 @@ export async function reserveSubscriptionCheckoutSlot(
     userId: string;
     attemptId?: string;
     ttlSeconds?: number;
+    /** `hashPayload` of the exact Checkout params (migration 0022). */
+    payloadHash?: string;
   }
-): Promise<{ reservationId: string }> {
-  const { data, error } = await supabase.rpc(
+): Promise<{ reservationId: string; payloadHashChecked: boolean }> {
+  const baseArgs = {
+    p_tenant_id: params.tenantId,
+    p_user_id: params.userId,
+    p_attempt_id: params.attemptId ?? null,
+    p_ttl_seconds: params.ttlSeconds ?? DEFAULT_CHECKOUT_RESERVATION_TTL_SECONDS,
+  };
+
+  let payloadHashChecked = params.payloadHash !== undefined;
+  let { data, error } = await supabase.rpc(
     "reserve_subscription_checkout_slot",
-    {
-      p_tenant_id: params.tenantId,
-      p_user_id: params.userId,
-      p_attempt_id: params.attemptId ?? null,
-      p_ttl_seconds: params.ttlSeconds ?? DEFAULT_CHECKOUT_RESERVATION_TTL_SECONDS,
-    }
+    payloadHashChecked ? { ...baseArgs, p_payload_hash: params.payloadHash } : baseArgs
   );
 
+  if (payloadHashChecked && error && isPayloadHashReserveMissing(error)) {
+    // Migration 0022 not applied yet: reserve as before (0019). The caller
+    // must then keep the previous Stripe key (without the payload hash), so
+    // a changed payload is still rejected by Stripe instead of creating a
+    // second Checkout Session.
+    payloadHashChecked = false;
+    ({ data, error } = await supabase.rpc("reserve_subscription_checkout_slot", baseArgs));
+  }
+
   if (error) {
+    if (isPayloadMismatchError(error)) {
+      throw new CheckoutPayloadMismatchError();
+    }
     if (isConflictError(error)) {
       throw new SubscriptionConflictError({
         tenantId: params.tenantId,
@@ -234,7 +298,7 @@ export async function reserveSubscriptionCheckoutSlot(
     );
   }
 
-  return { reservationId: data };
+  return { reservationId: data, payloadHashChecked };
 }
 
 /**

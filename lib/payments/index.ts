@@ -21,6 +21,9 @@
 export {
   getStripeClient,
   buildIdempotencyKey,
+  canonicalJson,
+  hashPayload,
+  isStripeIdempotencyError,
   createCheckoutSession,
   verifyWebhookSignature,
   MissingWebhookMetadataError,
@@ -29,6 +32,8 @@ export {
   releaseSubscriptionCheckoutSlot,
   releaseSubscriptionCheckoutSlotForUser,
   SubscriptionConflictError,
+  CheckoutPayloadMismatchError,
+  isPayloadHashReserveMissing,
   createBillingProductAndPrice,
   BillingCatalogWriteError,
 } from "@saas/payments";

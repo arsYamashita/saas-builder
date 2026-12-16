@@ -9,6 +9,8 @@ import {
   DEFAULT_CHECKOUT_RESERVATION_TTL_SECONDS,
   type SubscriptionConflictCheckClient,
   type SubscriptionReservationClient,
+  CheckoutPayloadMismatchError,
+  isPayloadHashReserveMissing,
 } from "../subscription-guard";
 
 // See [[stripe_recurring_subscription_missing_conflict_guard]].
@@ -139,7 +141,7 @@ describe("reserveSubscriptionCheckoutSlot / releaseSubscriptionCheckoutSlot", ()
       userId: "user-1",
     });
 
-    expect(result).toEqual({ reservationId: "reservation-1" });
+    expect(result).toEqual({ reservationId: "reservation-1", payloadHashChecked: false });
     expect(rpc).toHaveBeenCalledWith("reserve_subscription_checkout_slot", {
       p_tenant_id: "tenant-1",
       p_user_id: "user-1",
@@ -238,5 +240,79 @@ describe("reserveSubscriptionCheckoutSlot / releaseSubscriptionCheckoutSlot", ()
       p_tenant_id: "tenant-1",
       p_user_id: "user-1",
     });
+  });
+});
+
+describe("reserveSubscriptionCheckoutSlot with a payload hash (migration 0022)", () => {
+  const MISSING = {
+    code: "PGRST202",
+    message:
+      "Could not find the function public.reserve_subscription_checkout_slot(p_attempt_id, p_payload_hash, p_tenant_id, p_ttl_seconds, p_user_id) in the schema cache",
+    hint: "Perhaps you meant to call the function public.reserve_subscription_checkout_slot(p_attempt_id, p_tenant_id, p_ttl_seconds, p_user_id)",
+  };
+
+  it("sends p_payload_hash and reports payloadHashChecked", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: "r-1", error: null });
+    const result = await reserveSubscriptionCheckoutSlot({ rpc } as unknown as SubscriptionReservationClient, {
+      tenantId: "t",
+      userId: "u",
+      attemptId: "a",
+      payloadHash: "h1",
+    });
+    expect(result).toEqual({ reservationId: "r-1", payloadHashChecked: true });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc.mock.calls[0][1]).toMatchObject({ p_payload_hash: "h1", p_attempt_id: "a" });
+  });
+
+  it("maps CHECKOUT_PAYLOAD_MISMATCH to CheckoutPayloadMismatchError", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: { message: "CHECKOUT_PAYLOAD_MISMATCH" } });
+    await expect(
+      reserveSubscriptionCheckoutSlot({ rpc } as unknown as SubscriptionReservationClient, {
+        tenantId: "t",
+        userId: "u",
+        attemptId: "a",
+        payloadHash: "h2",
+      })
+    ).rejects.toBeInstanceOf(CheckoutPayloadMismatchError);
+  });
+
+  it("falls back to the 0019 call without the hash only for the missing-function answer", async () => {
+    const rpc = vi
+      .fn()
+      .mockResolvedValueOnce({ data: null, error: MISSING })
+      .mockResolvedValueOnce({ data: "r-1", error: null });
+    const result = await reserveSubscriptionCheckoutSlot({ rpc } as unknown as SubscriptionReservationClient, {
+      tenantId: "t",
+      userId: "u",
+      attemptId: "a",
+      payloadHash: "h1",
+    });
+    expect(result).toEqual({ reservationId: "r-1", payloadHashChecked: false });
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect("p_payload_hash" in rpc.mock.calls[1][1]).toBe(false);
+  });
+
+  it("does not fall back on other errors", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: { code: "42501", message: "permission denied" } });
+    await expect(
+      reserveSubscriptionCheckoutSlot({ rpc } as unknown as SubscriptionReservationClient, {
+        tenantId: "t",
+        userId: "u",
+        payloadHash: "h1",
+      })
+    ).rejects.toThrow(/Failed to reserve a checkout slot/);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("isPayloadHashReserveMissing matches only the 0022 function being absent", () => {
+    expect(isPayloadHashReserveMissing(MISSING)).toBe(true);
+    expect(
+      isPayloadHashReserveMissing({
+        code: "PGRST202",
+        message: "Could not find the function public.reserve_subscription_checkout_slot(p_attempt_id, p_tenant_id, p_ttl_seconds, p_user_id) in the schema cache",
+      })
+    ).toBe(false);
+    expect(isPayloadHashReserveMissing({ code: "PGRST203", message: MISSING.message })).toBe(false);
+    expect(isPayloadHashReserveMissing(null)).toBe(false);
   });
 });

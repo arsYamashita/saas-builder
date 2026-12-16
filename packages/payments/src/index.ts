@@ -8,6 +8,11 @@
  */
 export { getStripeClient } from "./stripe-client";
 export { buildIdempotencyKey } from "./idempotency";
+export {
+  canonicalJson,
+  hashPayload,
+  isStripeIdempotencyError,
+} from "./payload-hash";
 export { createCheckoutSession } from "./checkout";
 export { verifyWebhookSignature } from "./webhook";
 export { MissingWebhookMetadataError } from "./errors";
@@ -17,6 +22,8 @@ export {
   releaseSubscriptionCheckoutSlot,
   releaseSubscriptionCheckoutSlotForUser,
   SubscriptionConflictError,
+  CheckoutPayloadMismatchError,
+  isPayloadHashReserveMissing,
   CONFLICTING_SUBSCRIPTION_STATUSES,
   DEFAULT_CHECKOUT_RESERVATION_TTL_SECONDS,
   type SubscriptionConflictCheckClient,

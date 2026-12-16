@@ -78,6 +78,25 @@ timestamp. `attemptId` should be a client-generated id minted once per
 purchase attempt and reused across retries of that attempt, so retries
 converge on the same key while a fresh attempt gets a new one.
 
+Also append `hashPayload(params)` (SHA-256 of the key-sorted canonical JSON,
+first 16 hex chars) of the exact params object you pass to
+`createCheckoutSession`, so the key changes when the content changes and
+Stripe does not answer `idempotency_error`. Use `isStripeIdempotencyError`
+to tell that error apart from other Stripe failures.
+
+A changed key alone would let one attempt create a second Checkout Session,
+so pass the same hash to `reserveSubscriptionCheckoutSlot` as `payloadHash`.
+The reservation (migration `0022_checkout_reservation_payload_hash.sql`)
+then refuses the same `attemptId` with a different payload by throwing
+`CheckoutPayloadMismatchError`: answer 409 without calling Stripe and
+without releasing the reservation (it belongs to the earlier request). A
+reservation written before 0022 has no hash and refuses every hashed
+request of its attempt until it expires (fail-closed). When the database
+does not have 0022 yet, the helper reserves the 0019 way and returns
+`payloadHashChecked: false`; leave the hash out of the Stripe key then, so
+Stripe keeps rejecting a changed payload. Apply 0022 before relying on the
+409.
+
 ### 2. Webhook signatures MUST be verified — no escape hatch
 
 `verifyWebhookSignature` is the only supported way to turn a raw webhook

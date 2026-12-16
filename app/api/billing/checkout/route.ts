@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
+import type Stripe from "stripe";
 import {
   getStripeClient,
   buildIdempotencyKey,
   createCheckoutSession,
+  hashPayload,
+  isStripeIdempotencyError,
   reserveSubscriptionCheckoutSlot,
   releaseSubscriptionCheckoutSlot,
   SubscriptionConflictError,
+  CheckoutPayloadMismatchError,
 } from "@/lib/payments";
 import { createAdminClient } from "@/lib/db/supabase/admin";
 import { requireCurrentUser } from "@/lib/auth/current-user";
@@ -72,6 +76,55 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // The Checkout params are built BEFORE the reservation, so the
+    // reservation can compare their hash (migration 0022). Looking up the
+    // affiliate and the referral is find-or-create and has no money effect,
+    // so running it before the conflict guard is safe.
+    const { affiliateCode, visitorToken } = await getAffiliateTracking();
+
+    let referralId: string | null = null;
+    let affiliateId: string | null = null;
+
+    if (affiliateCode) {
+      const affiliate = await findAffiliateByCode(tenantId, affiliateCode);
+
+      if (affiliate) {
+        affiliateId = affiliate.id;
+
+        const referral = await findOrCreateReferral({
+          tenantId,
+          affiliateId: affiliate.id,
+          visitorToken,
+          referredUserId: user.id,
+        });
+
+        referralId = referral.id;
+      }
+    }
+
+    const checkoutParams: Stripe.Checkout.SessionCreateParams = {
+      mode: "subscription",
+      line_items: [
+        {
+          price: plan.price_id,
+          quantity: 1,
+        },
+      ],
+      success_url: `${process.env.NEXT_PUBLIC_APP_URL}/billing?checkout=success`,
+      cancel_url: `${process.env.NEXT_PUBLIC_APP_URL}/billing?checkout=cancel`,
+      client_reference_id: user.id,
+      customer_email: user.email,
+      metadata: {
+        tenant_id: tenantId,
+        app_user_id: user.id,
+        membership_plan_id: membershipPlanId,
+        referral_id: referralId ?? "",
+        affiliate_id: affiliateId ?? "",
+      },
+    };
+
+    const payloadHash = hashPayload(checkoutParams);
+
     // Conflict guard: ATOMICALLY reserve a checkout slot for this
     // tenant+user before creating anything in Stripe. A plain
     // SELECT-then-create check has a TOCTOU race — two concurrent
@@ -94,16 +147,33 @@ export async function POST(req: NextRequest) {
     >[0];
 
     let reservationId: string;
+    let payloadHashChecked: boolean;
     try {
       const reservation = await reserveSubscriptionCheckoutSlot(
         reservationClient,
         // attemptId: a retry of the SAME attempt (lost response, etc.)
         // gets back the SAME reservation instead of a 409, so it can
         // still reach Stripe's own idempotency-key replay below.
-        { tenantId, userId: user.id, attemptId }
+        // payloadHash: the same attempt with a CHANGED payload is refused
+        // here (migration 0022), because its Stripe key differs and Stripe
+        // would create a second Checkout Session for it.
+        { tenantId, userId: user.id, attemptId, payloadHash }
       );
       reservationId = reservation.reservationId;
+      payloadHashChecked = reservation.payloadHashChecked;
     } catch (conflictError) {
+      if (conflictError instanceof CheckoutPayloadMismatchError) {
+        // Do not release: the live reservation belongs to the earlier
+        // request of this attempt. Do not call Stripe at all.
+        return NextResponse.json(
+          {
+            error:
+              "前の購入手続きと内容が違います。前の手続きを最後まで進めるか、前と同じプランを選び直してください。30分たつと新しい内容で手続きできます。",
+            code: "CHECKOUT_PAYLOAD_MISMATCH",
+          },
+          { status: 409 }
+        );
+      }
       if (conflictError instanceof SubscriptionConflictError) {
         return NextResponse.json(
           {
@@ -119,28 +189,6 @@ export async function POST(req: NextRequest) {
     }
 
     try {
-      const { affiliateCode, visitorToken } = await getAffiliateTracking();
-
-      let referralId: string | null = null;
-      let affiliateId: string | null = null;
-
-      if (affiliateCode) {
-        const affiliate = await findAffiliateByCode(tenantId, affiliateCode);
-
-        if (affiliate) {
-          affiliateId = affiliate.id;
-
-          const referral = await findOrCreateReferral({
-            tenantId,
-            affiliateId: affiliate.id,
-            visitorToken,
-            referredUserId: user.id,
-          });
-
-          referralId = referral.id;
-        }
-      }
-
       // Idempotency key: without it, a client-side retry or network timeout
       // on this endpoint creates a second Checkout Session (and, once paid, a
       // second subscription) for the same purchase attempt.
@@ -156,40 +204,40 @@ export async function POST(req: NextRequest) {
       // deduplicated within Stripe's 24h key window (acceptable for
       // subscription checkout, where an immediate same-plan re-purchase is
       // itself almost always a duplicate).
+      // The key also carries a hash of the exact params sent to Stripe. Stripe
+      // rejects a reused key whose parameters differ (idempotency_error), so
+      // when the content changes within one attempt (referral cookie set,
+      // price_id swapped, ...) the key must change too, while an identical
+      // retry keeps the same key. The hash and the request use this one
+      // object so they cannot drift apart.
+      // See [[idempotency_key_only_completion_check_ignores_changed_input_after_reconnect]].
       const idempotencyKey = buildIdempotencyKey([
         "checkout",
         user.id,
         membershipPlanId,
         attemptId ?? "",
+        // Without migration 0022 the reservation could not compare the
+        // payload, so keep the previous key: Stripe then rejects a changed
+        // payload (idempotency_error, answered 409 below) instead of
+        // creating a second Checkout Session.
+        ...(payloadHashChecked ? [payloadHash] : []),
       ]);
 
       const session = await createCheckoutSession(
         stripe,
-        {
-          mode: "subscription",
-          line_items: [
-            {
-              price: plan.price_id,
-              quantity: 1,
-            },
-          ],
-          success_url: `${process.env.NEXT_PUBLIC_APP_URL}/billing?checkout=success`,
-          cancel_url: `${process.env.NEXT_PUBLIC_APP_URL}/billing?checkout=cancel`,
-          client_reference_id: user.id,
-          customer_email: user.email,
-          metadata: {
-            tenant_id: tenantId,
-            app_user_id: user.id,
-            membership_plan_id: membershipPlanId,
-            referral_id: referralId ?? "",
-            affiliate_id: affiliateId ?? "",
-          },
-        },
+        checkoutParams,
         idempotencyKey
       );
 
       return NextResponse.json({ url: session.url }, { status: 200 });
     } catch (error) {
+      // Stripe's idempotency_error means an earlier request already created
+      // a Checkout Session with this key. The reservation belongs to that
+      // session, so keep it: releasing it would let another attempt reserve
+      // and create a second session while the first is still payable.
+      if (isStripeIdempotencyError(error)) {
+        throw error;
+      }
       // The reservation is only useful up to a successful Checkout Session
       // creation — on any failure past that point, release it immediately
       // instead of making the user wait out the full TTL to retry.
@@ -206,6 +254,21 @@ export async function POST(req: NextRequest) {
       throw error;
     }
   } catch (error) {
+    if (isStripeIdempotencyError(error)) {
+      // Stripe saw this key with different parameters. Do not log the key or
+      // the customer email; the message from Stripe is generic.
+      // Stripe's message for this error quotes the idempotency key, so only
+      // a fixed line is logged.
+      console.error("[billing/checkout] stripe idempotency_error");
+      return NextResponse.json(
+        {
+          error: "checkout_retry_required",
+          code: "CHECKOUT_RETRY_REQUIRED",
+          message: "もう一度お試しください",
+        },
+        { status: 409 }
+      );
+    }
     return serverErrorResponse("billing/checkout", error, {
       message: "Failed to create checkout session",
     });
