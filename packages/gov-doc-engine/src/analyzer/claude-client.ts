@@ -13,7 +13,27 @@ const PIPELINE_NAME = "gov-doc-engine.subsidy-extraction";
 export class AiApiUnavailableError extends Error {}
 export class AiUsageLimitExceededError extends Error {}
 export class AiResponseParseError extends Error {}
+/**
+ * 出力の上限 (max_tokens) で応答が打ち切られた。JSON が途中で切れているので、
+ * 解析の失敗と同じ扱いで呼び出し側に返す (AiResponseParseError を継承)。
+ */
+export class AiResponseTruncatedError extends AiResponseParseError {}
 export class AiRefusalError extends Error {}
+
+/**
+ * 1回の呼び出しの出力の上限。既定のモデル (claude-opus-5-5) は思考を切れず、
+ * effort が low でも思考と JSON が同じ上限を分け合う。前の 2048 では JSON の前に
+ * 上限に届くおそれがあるので広げた。実際に使った分だけが finalize で精算される。
+ */
+export const MAX_OUTPUT_TOKENS = 8192;
+
+/**
+ * output_config.effort を受け付けないモデル。1つ前の既定の Haiku 4.5 は
+ * effort を送ると 400 になるので、このモデルのときだけ effort を外す。
+ */
+function supportsEffort(model: string): boolean {
+  return !model.startsWith("claude-haiku-4-5");
+}
 
 /** claude-api スキルが要求する最小限のレスポンス形。実 SDK の型に依存しない。 */
 export interface ClaudeMessageResponse {
@@ -298,9 +318,12 @@ export async function analyzeDiff(
     try {
       response = await deps.client.messages.create({
         model,
-        max_tokens: 2048,
+        max_tokens: MAX_OUTPUT_TOKENS,
         // 抽出タスクなので低コストの effort で十分。
-        output_config: { effort: "low", format: { type: "json_schema", schema: SUBSIDY_OUTPUT_JSON_SCHEMA } },
+        output_config: {
+          ...(supportsEffort(model) ? { effort: "low" as const } : {}),
+          format: { type: "json_schema", schema: SUBSIDY_OUTPUT_JSON_SCHEMA },
+        },
         // system prompt は全呼び出しで不変 → cache_control でキャッシュしコストを抑える。
         system: [{ type: "text", text: SYSTEM_INSTRUCTIONS, cache_control: { type: "ephemeral" } }],
         messages: [{ role: "user", content: buildUserPrompt(request) }],
@@ -364,6 +387,16 @@ export async function analyzeDiff(
   if (response.stop_reason === "refusal") {
     await recordAiFailure(deps.alertSink, deps.failureTracker, { pipeline: PIPELINE_NAME, reason: "refusal" }, now());
     throw new AiRefusalError("Claude declined the request (stop_reason: refusal)");
+  }
+
+  if (response.stop_reason === "max_tokens") {
+    await recordAiFailure(
+      deps.alertSink,
+      deps.failureTracker,
+      { pipeline: PIPELINE_NAME, reason: "max_tokens" },
+      now(),
+    );
+    throw new AiResponseTruncatedError("Claude response was cut off at max_tokens");
   }
 
   const textBlock = response.content.find((b) => b.type === "text" && typeof b.text === "string");
