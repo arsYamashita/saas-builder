@@ -344,7 +344,7 @@ describe("POST /api/billing/checkout", () => {
       mockSessionsCreate.mockRejectedValue(
         Object.assign(
           new Error(
-            "Keys for idempotent requests can only be used with the same parameters"
+            "Keys for idempotent requests can only be used with the same parameters they were first used with. Try using a key other than 'checkout:user-1:plan-1:attempt-abc' if you meant to execute a different request."
           ),
           { type: "StripeIdempotencyError", rawType: "idempotency_error" }
         )
@@ -355,6 +355,7 @@ describe("POST /api/billing/checkout", () => {
       expect(res.status).toBe(409);
       expect(await res.json()).toEqual({
         error: "checkout_retry_required",
+        code: "CHECKOUT_RETRY_REQUIRED",
         message: "もう一度お試しください",
       });
       // An earlier request already created a session with this key; its

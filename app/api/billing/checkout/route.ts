@@ -168,7 +168,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           {
             error:
-              "購入の内容が前回の手続きと変わりました。ページを読み込み直してから、もう一度お試しください。",
+              "前の購入手続きと内容が違います。前の手続きを最後まで進めるか、前と同じプランを選び直してください。30分たつと新しい内容で手続きできます。",
             code: "CHECKOUT_PAYLOAD_MISMATCH",
           },
           { status: 409 }
@@ -257,12 +257,13 @@ export async function POST(req: NextRequest) {
     if (isStripeIdempotencyError(error)) {
       // Stripe saw this key with different parameters. Do not log the key or
       // the customer email; the message from Stripe is generic.
-      console.error("[billing/checkout] stripe idempotency_error", {
-        message: error instanceof Error ? error.message : undefined,
-      });
+      // Stripe's message for this error quotes the idempotency key, so only
+      // a fixed line is logged.
+      console.error("[billing/checkout] stripe idempotency_error");
       return NextResponse.json(
         {
           error: "checkout_retry_required",
+          code: "CHECKOUT_RETRY_REQUIRED",
           message: "もう一度お試しください",
         },
         { status: 409 }
