@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { InMemoryIdempotencyStore, createSupabaseIdempotencyStore } from "../store";
+import {
+  InMemoryIdempotencyStore,
+  createSupabaseIdempotencyStore,
+  isRequestHashColumnMissing,
+} from "../store";
 import type { SupabaseLike } from "../store";
 
 describe("InMemoryIdempotencyStore", () => {
@@ -31,7 +35,7 @@ describe("InMemoryIdempotencyStore", () => {
     await store.complete("tenant-1", "k1", 201, { orderId: "o1" }, token);
 
     const replay = await store.claim("tenant-1", "k1", 60_000);
-    expect(replay).toEqual({ kind: "completed", status: 201, body: { orderId: "o1" } });
+    expect(replay).toEqual({ kind: "completed", status: 201, body: { orderId: "o1" }, requestHash: null });
   });
 
   it("allows a fresh claim again after release() (failed attempt)", async () => {
@@ -185,8 +189,11 @@ function makeFilterChain(
   return chain;
 }
 
-function makeFakeSupabase(): { client: SupabaseLike; rows: Map<string, Row> } {
+function makeFakeSupabase(
+  opts: { noHashColumn?: boolean; upsertError?: { code: string; message: string } } = {}
+): { client: SupabaseLike; rows: Map<string, Row>; upserts: Row[] } {
   const rows = new Map<string, Row>();
+  const upserts: Row[] = [];
   const rowKeyOf = (row: Row) => `${row.scope}::${row.key}`;
 
   const client: SupabaseLike = {
@@ -194,8 +201,22 @@ function makeFakeSupabase(): { client: SupabaseLike; rows: Map<string, Row> } {
       return {
         upsert(row: Row, _opts: { onConflict: string; ignoreDuplicates: true }) {
           const k = rowKeyOf(row);
+          upserts.push(row);
           return {
             async select() {
+              if (opts.upsertError) {
+                return { data: null, error: opts.upsertError };
+              }
+              if (opts.noHashColumn && "request_hash" in row) {
+                // PostgREST before migration 0021 (observed on a local stack).
+                return {
+                  data: null,
+                  error: {
+                    code: "PGRST204",
+                    message: `Could not find the 'request_hash' column of '${_table}' in the schema cache`,
+                  },
+                };
+              }
               if (rows.has(k)) {
                 // ignoreDuplicates: true → conflicting row is skipped, no data.
                 return { data: [], error: null };
@@ -209,6 +230,9 @@ function makeFakeSupabase(): { client: SupabaseLike; rows: Map<string, Row> } {
           return makeFilterChain(rows, rowKeyOf, (matches) => matches);
         },
         update(patch: Row) {
+          if (opts.noHashColumn && "request_hash" in patch) {
+            throw new Error("update sent request_hash to a table without the column");
+          }
           return makeFilterChain(rows, rowKeyOf, (matches) => {
             return matches.map((existing) => {
               const updated = { ...existing, ...patch };
@@ -229,7 +253,7 @@ function makeFakeSupabase(): { client: SupabaseLike; rows: Map<string, Row> } {
     },
   };
 
-  return { client, rows };
+  return { client, rows, upserts };
 }
 
 describe("createSupabaseIdempotencyStore", () => {
@@ -256,7 +280,7 @@ describe("createSupabaseIdempotencyStore", () => {
     await store.complete("tenant-1", "k1", 201, { id: "abc" }, token);
 
     const replay = await store.claim("tenant-1", "k1", 60_000);
-    expect(replay).toEqual({ kind: "completed", status: 201, body: { id: "abc" } });
+    expect(replay).toEqual({ kind: "completed", status: 201, body: { id: "abc" }, requestHash: null });
   });
 
   it("isolates the same key across two different scopes (tenant boundary)", async () => {
@@ -306,5 +330,150 @@ describe("createSupabaseIdempotencyStore", () => {
 
     const rejectedForStale = await store.extend("tenant-1", "k1", "wrong-token", 999_999);
     expect(rejectedForStale).toBe(false);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// request_hash persistence (instruction 190)
+// ---------------------------------------------------------------------------
+
+describe("InMemoryIdempotencyStore request hash", () => {
+  it("returns the stored hash on completed and in_progress", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const first = await store.claim("s", "k1", 60_000, "hash-a");
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "in_progress",
+      requestHash: "hash-a",
+    });
+    await store.complete("s", "k1", 200, { ok: 1 }, (first as { token: string }).token);
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "completed",
+      status: 200,
+      body: { ok: 1 },
+      requestHash: "hash-a",
+    });
+  });
+
+  it("returns null when no hash was supplied at claim time", async () => {
+    const store = new InMemoryIdempotencyStore();
+    await store.claim("s", "k1", 60_000);
+    expect(await store.claim("s", "k1", 60_000, "hash-a")).toEqual({
+      kind: "in_progress",
+      requestHash: null,
+    });
+  });
+});
+
+describe("createSupabaseIdempotencyStore request hash", () => {
+  it("writes request_hash on the claimed row", async () => {
+    const { client, rows } = makeFakeSupabase();
+    const store = createSupabaseIdempotencyStore(client);
+    await store.claim("s", "k1", 60_000, "hash-a");
+    expect(rows.get("s::k1")?.request_hash).toBe("hash-a");
+  });
+
+  it("returns the stored hash on in_progress and completed", async () => {
+    const { client } = makeFakeSupabase();
+    const store = createSupabaseIdempotencyStore(client);
+    const first = await store.claim("s", "k1", 60_000, "hash-a");
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "in_progress",
+      requestHash: "hash-a",
+    });
+    await store.complete("s", "k1", 201, { id: 1 }, (first as { token: string }).token);
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "completed",
+      status: 201,
+      body: { id: 1 },
+      requestHash: "hash-a",
+    });
+  });
+
+  it("returns null for a legacy row without request_hash (fail-closed input)", async () => {
+    const { client, rows } = makeFakeSupabase();
+    rows.set("s::legacy", {
+      scope: "s",
+      key: "legacy",
+      status: "completed",
+      token: "t",
+      response_status: 200,
+      response_body: { old: true },
+    });
+    const store = createSupabaseIdempotencyStore(client);
+    expect(await store.claim("s", "legacy", 60_000, "hash-a")).toEqual({
+      kind: "completed",
+      status: 200,
+      body: { old: true },
+      requestHash: null,
+    });
+  });
+
+  it("stores the new hash when a stale claim is reclaimed", async () => {
+    const { client, rows } = makeFakeSupabase();
+    const store = createSupabaseIdempotencyStore(client);
+    await store.claim("s", "k1", 60_000, "hash-a");
+    rows.get("s::k1")!.expires_at = new Date(Date.now() - 1000).toISOString();
+    const re = await store.claim("s", "k1", 60_000, "hash-b");
+    expect(re.kind).toBe("own");
+    expect(rows.get("s::k1")?.request_hash).toBe("hash-b");
+  });
+});
+
+describe("createSupabaseIdempotencyStore before migration 0021 (no request_hash column)", () => {
+  it("claims without the column and marks outcomes hashUnavailable", async () => {
+    const { client, rows, upserts } = makeFakeSupabase({ noHashColumn: true });
+    const store = createSupabaseIdempotencyStore(client);
+    const first = await store.claim("s", "k1", 60_000, "hash-a");
+    expect(first.kind).toBe("own");
+    expect(upserts).toHaveLength(2);
+    expect("request_hash" in upserts[1]).toBe(false);
+    expect(rows.get("s::k1")?.request_hash).toBeUndefined();
+
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "in_progress",
+      requestHash: null,
+      hashUnavailable: true,
+    });
+    await store.complete("s", "k1", 201, { id: 1 }, (first as { token: string }).token);
+    expect(await store.claim("s", "k1", 60_000, "hash-b")).toEqual({
+      kind: "completed",
+      status: 201,
+      body: { id: 1 },
+      requestHash: null,
+      hashUnavailable: true,
+    });
+  });
+
+  it("reclaims a stale claim without sending request_hash", async () => {
+    const { client, rows } = makeFakeSupabase({ noHashColumn: true });
+    const store = createSupabaseIdempotencyStore(client);
+    await store.claim("s", "k1", 60_000, "hash-a");
+    rows.get("s::k1")!.expires_at = new Date(Date.now() - 1000).toISOString();
+    const re = await store.claim("s", "k1", 60_000, "hash-b");
+    expect(re.kind).toBe("own");
+  });
+
+  it("any other upsert error still fails the claim", async () => {
+    for (const err of [
+      { code: "PGRST204", message: "Could not find the 'other_col' column of 'idempotency_keys' in the schema cache" },
+      { code: "PGRST204", message: "Could not find the 'request_hash' column of 'another_table' in the schema cache" },
+      { code: "42501", message: "permission denied for table idempotency_keys" },
+    ]) {
+      const { client, upserts } = makeFakeSupabase({ upsertError: err });
+      const store = createSupabaseIdempotencyStore(client);
+      await expect(store.claim("s", "k1", 60_000, "hash-a")).rejects.toThrow(/claim insert failed/);
+      expect(upserts).toHaveLength(1);
+    }
+  });
+});
+
+describe("isRequestHashColumnMissing", () => {
+  it("matches only PostgREST's missing request_hash column answer for the given table", () => {
+    const msg = "Could not find the 'request_hash' column of 'idempotency_keys' in the schema cache";
+    expect(isRequestHashColumnMissing({ code: "PGRST204", message: msg }, "idempotency_keys")).toBe(true);
+    expect(isRequestHashColumnMissing({ code: "PGRST204", message: msg }, "idempotency")).toBe(false);
+    expect(isRequestHashColumnMissing({ code: "42703", message: msg }, "idempotency_keys")).toBe(false);
+    expect(isRequestHashColumnMissing(null, "idempotency_keys")).toBe(false);
   });
 });

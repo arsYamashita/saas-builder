@@ -22,6 +22,7 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
       token: string;
       responseStatus?: number;
       responseBody?: unknown;
+      requestHash: string | null;
       expiresAt: number;
     }
   >();
@@ -30,14 +31,19 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
     return `${scope}::${key}`;
   }
 
-  async claim(scope: string, key: string, ttlMs: number): Promise<ClaimOutcome> {
+  async claim(
+    scope: string,
+    key: string,
+    ttlMs: number,
+    requestHash: string | null = null
+  ): Promise<ClaimOutcome> {
     const rowKey = this.rowKey(scope, key);
     const now = Date.now();
     const existing = this.rows.get(rowKey);
 
     if (!existing) {
       const token = randomToken();
-      this.rows.set(rowKey, { status: "processing", token, expiresAt: now + ttlMs });
+      this.rows.set(rowKey, { status: "processing", token, requestHash, expiresAt: now + ttlMs });
       return { kind: "own", token };
     }
 
@@ -46,6 +52,7 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
         kind: "completed",
         status: existing.responseStatus ?? 200,
         body: existing.responseBody,
+        requestHash: existing.requestHash,
       };
     }
 
@@ -57,11 +64,11 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
       // write). A real backing store must achieve the same guarantee with
       // an atomic conditional statement — see IdempotencyStore.claim doc.
       const token = randomToken();
-      this.rows.set(rowKey, { status: "processing", token, expiresAt: now + ttlMs });
+      this.rows.set(rowKey, { status: "processing", token, requestHash, expiresAt: now + ttlMs });
       return { kind: "own", token };
     }
 
-    return { kind: "in_progress" };
+    return { kind: "in_progress", requestHash: existing.requestHash };
   }
 
   async complete(
@@ -87,6 +94,7 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
       token,
       responseStatus: status,
       responseBody: body,
+      requestHash: existing.requestHash,
       expiresAt: Number.POSITIVE_INFINITY,
     });
     return true;
@@ -197,6 +205,24 @@ export interface SupabaseIdempotencyStoreOptions {
  * caller whose TTL lapsed mid-flight and was reclaimed by someone else
  * can never clobber the new owner's row — see `ClaimOutcome["own"].token`.
  */
+/**
+ * PostgREST's answer when a write names a column the table does not have:
+ * code PGRST204, "Could not find the 'request_hash' column of '<table>' in
+ * the schema cache". Only this exact answer means "migration 0021 is not
+ * applied yet"; any other error is a real failure.
+ */
+export function isRequestHashColumnMissing(
+  error: { code?: unknown; message?: unknown } | null | undefined,
+  table: string
+): boolean {
+  const e = error;
+  return (
+    e?.code === "PGRST204" &&
+    typeof e.message === "string" &&
+    e.message.startsWith(`Could not find the 'request_hash' column of '${table}' `)
+  );
+}
+
 export function createSupabaseIdempotencyStore(
   client: SupabaseLike,
   options: SupabaseIdempotencyStoreOptions = {}
@@ -221,29 +247,39 @@ export function createSupabaseIdempotencyStore(
     scope: string,
     key: string,
     ttlMs: number,
+    requestHash: string | null = null,
     attempt = 0
   ): Promise<ClaimOutcome> {
     const nowIso = new Date().toISOString();
     const expiresAtIso = new Date(Date.now() + ttlMs).toISOString();
     const token = randomToken();
 
-    const { data: inserted, error: insertError } = await client
-      .from(table)
-      .upsert(
-        {
-          scope,
-          key,
-          status: "processing",
-          token,
-          started_at: nowIso,
-          expires_at: expiresAtIso,
-          response_status: null,
-          response_body: null,
-          completed_at: null,
-        },
-        { onConflict: "scope,key", ignoreDuplicates: true }
-      )
-      .select();
+    const claimRow = (withHash: boolean) => ({
+      scope,
+      key,
+      status: "processing",
+      token,
+      ...(withHash ? { request_hash: requestHash } : {}),
+      started_at: nowIso,
+      expires_at: expiresAtIso,
+      response_status: null,
+      response_body: null,
+      completed_at: null,
+    });
+    const upsertClaim = (withHash: boolean) =>
+      client
+        .from(table)
+        .upsert(claimRow(withHash), { onConflict: "scope,key", ignoreDuplicates: true })
+        .select();
+
+    let hashColumnMissing = false;
+    let { data: inserted, error: insertError } = await upsertClaim(true);
+    if (insertError && isRequestHashColumnMissing(insertError, table)) {
+      // Migration 0021 not applied yet: claim exactly as before the hash
+      // existed, and tell the caller it cannot compare content.
+      hashColumnMissing = true;
+      ({ data: inserted, error: insertError } = await upsertClaim(false));
+    }
 
     if (insertError) {
       throw new Error(`idempotency claim insert failed: ${insertError.message}`);
@@ -263,35 +299,46 @@ export function createSupabaseIdempotencyStore(
           `idempotency claim for scope=${scope} key=${key} could not settle after ${maxClaimAttempts} attempts (contention)`
         );
       }
-      return claim(scope, key, ttlMs, attempt + 1);
+      return claim(scope, key, ttlMs, requestHash, attempt + 1);
     }
+
+    const storedHash = (existing.request_hash as string | null | undefined) ?? null;
+    const hashFlag = hashColumnMissing ? { hashUnavailable: true as const } : {};
 
     if (existing.status === "completed") {
       return {
         kind: "completed",
         status: (existing.response_status as number) ?? 200,
         body: existing.response_body,
+        requestHash: storedHash,
+        ...hashFlag,
       };
     }
 
     // status === "processing"
     const expiresAt = new Date(existing.expires_at as string).getTime();
     if (expiresAt > Date.now()) {
-      return { kind: "in_progress" };
+      return {
+        kind: "in_progress",
+        requestHash: storedHash,
+        ...hashFlag,
+      };
     }
 
     // Stale — attempt atomic reclaim with a fresh token.
+    const reclaimRow = {
+      status: "processing",
+      token,
+      ...(hashColumnMissing ? {} : { request_hash: requestHash }),
+      started_at: nowIso,
+      expires_at: expiresAtIso,
+      response_status: null,
+      response_body: null,
+      completed_at: null,
+    };
     const { data: reclaimed, error: reclaimError } = await client
       .from(table)
-      .update({
-        status: "processing",
-        token,
-        started_at: nowIso,
-        expires_at: expiresAtIso,
-        response_status: null,
-        response_body: null,
-        completed_at: null,
-      })
+      .update(reclaimRow)
       .eq("scope", scope)
       .eq("key", key)
       .eq("status", "processing")
@@ -313,7 +360,7 @@ export function createSupabaseIdempotencyStore(
         `idempotency claim for scope=${scope} key=${key} could not settle after ${maxClaimAttempts} attempts (contention)`
       );
     }
-    return claim(scope, key, ttlMs, attempt + 1);
+    return claim(scope, key, ttlMs, requestHash, attempt + 1);
   }
 
   return {

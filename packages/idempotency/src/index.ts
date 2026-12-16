@@ -20,6 +20,7 @@ export { IdempotencyInProgressError, IdempotencyClaimLostError } from "./types";
 export {
   InMemoryIdempotencyStore,
   createSupabaseIdempotencyStore,
+  isRequestHashColumnMissing,
 } from "./store";
 export type {
   SupabaseLike,
