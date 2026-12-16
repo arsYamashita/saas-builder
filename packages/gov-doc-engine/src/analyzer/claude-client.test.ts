@@ -10,10 +10,13 @@ import {
   AiApiUnavailableError,
   AiUsageLimitExceededError,
   AiResponseParseError,
+  AiResponseTruncatedError,
   AiRefusalError,
+  MAX_OUTPUT_TOKENS,
   type ClaudeMessagesClient,
   type ClaudeMessageResponse,
 } from "./claude-client";
+import { MODELS } from "@saas/llm-guard";
 import { InMemoryTenantUsageGuard } from "./usage-guard";
 import { FailureThresholdTracker, InMemoryAlertSink } from "./alerts";
 import type { DiffAnalysisRequest } from "./schema";
@@ -146,6 +149,48 @@ describe("analyzeDiff", () => {
     expect(deps.alertSink.failures.map((f) => f.reason)).toContain("refusal");
   });
 
+  it("throws AiResponseTruncatedError and alerts max_tokens when the reply hits the output cap", async () => {
+    const client = makeClient({
+      stop_reason: "max_tokens",
+      content: [{ type: "text", text: '{"isRelevant": tr' }],
+      usage: { input_tokens: 100, output_tokens: MAX_OUTPUT_TOKENS },
+    });
+    const deps = makeDeps(client);
+
+    const err = await analyzeDiff(makeRequest(), deps).catch((e) => e);
+    expect(err).toBeInstanceOf(AiResponseTruncatedError);
+    // 既存の呼び出し側が AiResponseParseError で受けていても拾えること
+    expect(err).toBeInstanceOf(AiResponseParseError);
+    expect(deps.alertSink.failures.map((f) => f.reason)).toEqual(["max_tokens"]);
+  });
+
+  it("sends max_tokens with room for thinking and effort low on the default model", async () => {
+    const client = makeClient({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+      usage: { input_tokens: 100, output_tokens: 10 },
+    });
+    await analyzeDiff(makeRequest(), makeDeps(client));
+
+    const params = vi.mocked(client.messages.create).mock.calls[0][0];
+    expect(params.max_tokens).toBe(MAX_OUTPUT_TOKENS);
+    expect(MAX_OUTPUT_TOKENS).toBeGreaterThanOrEqual(8192);
+    expect(params.output_config?.effort).toBe("low");
+  });
+
+  it("omits effort for the previous Haiku default, which rejects it", async () => {
+    const client = makeClient({
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
+      usage: { input_tokens: 100, output_tokens: 10 },
+    });
+    await analyzeDiff(makeRequest(), { ...makeDeps(client), model: "claude-haiku-4-5-20251001" });
+
+    const params = vi.mocked(client.messages.create).mock.calls[0][0];
+    expect(params.output_config).not.toHaveProperty("effort");
+    expect(params.output_config?.format?.type).toBe("json_schema");
+  });
+
   it("throws AiResponseParseError and alerts on invalid JSON in the response", async () => {
     const client = makeClient({
       stop_reason: "end_turn",
@@ -189,7 +234,7 @@ describe("analyzeDiff", () => {
     await analyzeDiff(makeRequest(), deps);
 
     expect(client.messages.create).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "claude-opus-4-8" }),
+      expect.objectContaining({ model: MODELS.opus }),
     );
   });
 
@@ -199,11 +244,11 @@ describe("analyzeDiff", () => {
       content: [{ type: "text", text: JSON.stringify(VALID_EXTRACTION) }],
       usage: { input_tokens: 100, output_tokens: 10 },
     });
-    const deps = { ...makeDeps(client), model: "claude-sonnet-5" };
+    const deps = { ...makeDeps(client), model: MODELS.sonnet };
 
     await analyzeDiff(makeRequest(), deps);
 
-    expect(client.messages.create).toHaveBeenCalledWith(expect.objectContaining({ model: "claude-sonnet-5" }));
+    expect(client.messages.create).toHaveBeenCalledWith(expect.objectContaining({ model: MODELS.sonnet }));
   });
 });
 
