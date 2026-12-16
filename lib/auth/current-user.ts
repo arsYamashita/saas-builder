@@ -67,7 +67,9 @@ export async function requireTenantUser() {
 
   // users の行はあるが所属が無い人 (users の upsert のあとで登録が止まった人) も、
   // getCurrentTenantForUser と同じく 1 回だけ立て直す。
-  if (!tenantUser && (await recoverInterruptedSignup(user))) {
+  // 立て直しを試さなかったときも探し直す (同時に走った別の立て直しが作っていることがある)。
+  if (!tenantUser) {
+    await recoverInterruptedSignup(user);
     ({ data: tenantUser } = await fetchMembership());
   }
 

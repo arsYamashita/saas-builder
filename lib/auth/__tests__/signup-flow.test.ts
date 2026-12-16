@@ -29,6 +29,8 @@ function createFakeDb(options: FakeOptions = {}) {
     rpcMissing: options.rpcMissing ?? false,
     /** rpcMissing のときに RPC が返すエラー。既定は PostgREST の実際の形。 */
     rpcError: null as { code: string; message: string } | null,
+    /** 状態を問わない所属の確認の直前に1回だけ呼ぶ (同時の立て直しの割り込みを模す)。 */
+    beforeAnyMembershipCheck: null as null | (() => void),
   };
   let seq = 0;
 
@@ -116,6 +118,9 @@ function createFakeDb(options: FakeOptions = {}) {
               if (table === "tenant_users") {
                 if (filters.status === undefined) {
                   // 状態を問わない所属の確認 (recoverInterruptedSignup)
+                  const hook = state.beforeAnyMembershipCheck;
+                  state.beforeAnyMembershipCheck = null;
+                  hook?.();
                   const any = tables.tenant_users.find((r) => r.user_id === filters.user_id);
                   return { data: any ? { tenant_id: any.tenant_id } : null, error: null };
                 }
@@ -152,8 +157,15 @@ function createFakeDb(options: FakeOptions = {}) {
         return { data: null, error: { message: "tenant creation failed" } };
       }
       // RPC 本体 (0020 の SQL) と同じ振る舞い: 既存所属があれば作らない。
+      // 有効でない所属だけがある人には作らずに失敗する。
       let created = false;
       let membership = activeMembership(String(args.p_user_id));
+      if (!membership && tables.tenant_users.some((r) => r.user_id === args.p_user_id)) {
+        return {
+          data: null,
+          error: { code: "P0001", message: "ensure_signup_tenant: user has no active membership but has an inactive one" },
+        };
+      }
       if (!membership) {
         seq += 1;
         const tenant = {
@@ -426,6 +438,52 @@ describe("立て直しの対象と範囲", () => {
     await expect(requireTenantUser()).rejects.toThrow("Unauthorized");
     expect(db.calls.rpc).toBe(0);
     expect(db.tables.tenants).toHaveLength(1);
+  });
+
+  it("無効にされた人で runSignupFlow を呼んでも、関数 (フェイク) が断りテナントは増えない", async () => {
+    db.tables.tenants.push({ id: "tenant-old", name: "Old", slug: "old", owner_user_id: "x", plan_type: "starter", status: "active" });
+    db.tables.tenant_users.push({ tenant_id: "tenant-old", user_id: "user-1", role: "member", status: "suspended", joined_at: "2026-01-01" });
+    await expect(runSignupFlow(signupArgs)).rejects.toThrow(/Failed to create tenant/);
+    expect(db.tables.tenants).toHaveLength(1);
+  });
+
+  it("最初の確認のあとに別の立て直しが所属を作っていたら、それを返す", async () => {
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One" });
+    db.state.beforeAnyMembershipCheck = () => {
+      db.tables.tenants.push({ id: "tenant-other", name: "T", slug: "t", owner_user_id: "user-1", plan_type: "starter", status: "active" });
+      db.tables.tenant_users.push({ tenant_id: "tenant-other", user_id: "user-1", role: "owner", status: "active", joined_at: "2026-01-01" });
+    };
+    const membership = await getCurrentTenantForUser();
+    expect(membership.tenant_id).toBe("tenant-other");
+    expect(db.calls.rpc).toBe(0);
+
+    db.state.beforeAnyMembershipCheck = null;
+    db = createFakeDb();
+    db.tables.users.push({ id: "user-1", email: "user1@example.com", display_name: "User One" });
+    db.state.beforeAnyMembershipCheck = () => {
+      db.tables.tenants.push({ id: "tenant-other", name: "T", slug: "t", owner_user_id: "user-1", plan_type: "starter", status: "active" });
+      db.tables.tenant_users.push({ tenant_id: "tenant-other", user_id: "user-1", role: "owner", status: "active", joined_at: "2026-01-01" });
+    };
+    const { tenantId } = await requireTenantUser();
+    expect(tenantId).toBe("tenant-other");
+  });
+
+  it("認証のメタデータの表示名が文字列でなくても、メールの前半で立て直す", async () => {
+    const { getAuthSession } = await import("@/lib/auth/session");
+    vi.mocked(getAuthSession).mockResolvedValueOnce({
+      user: { id: "user-1", email: "user1@example.com", displayName: { bad: true } as unknown as string },
+    } as Awaited<ReturnType<typeof getAuthSession>>);
+    await getCurrentTenantForUser();
+    expect(db.tables.users[0]).toMatchObject({ display_name: "user1" });
+  });
+
+  it("紹介は、その呼び出しでテナントを作ったときだけ記録する (登録済みのアドレスで送り直しても書かない)", async () => {
+    const { findOrCreateReferral } = await import("@/lib/affiliate/find-or-create-referral");
+    vi.mocked(findOrCreateReferral).mockClear();
+    await runSignupFlow({ ...signupArgs, affiliateCode: "AFF" });
+    expect(findOrCreateReferral).toHaveBeenCalledTimes(1);
+    await runSignupFlow({ ...signupArgs, affiliateCode: "AFF" });
+    expect(findOrCreateReferral).toHaveBeenCalledTimes(1);
   });
 
   it("立て直しは本人が保存した表示名を上書きしない", async () => {

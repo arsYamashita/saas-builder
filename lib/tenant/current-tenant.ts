@@ -48,7 +48,10 @@ export async function getCurrentTenantForUser() {
   // 1 回だけ立て直し (recoverInterruptedSignup)、再度探す。立て直しは
   // ensure_signup_tenant (user_id 単位の lock と既存確認つき) を通るので、
   // 同時に何回呼ばれてもテナントは 1 つしかできない。再帰はしない。
-  if (ALLOW_SELF_SERVE_TENANT_RECOVERY && (await recoverInterruptedSignup(sessionUser))) {
+  // 立て直しを試さなかったときも探し直す。同時に走った別の立て直しが、最初の
+  // 確認と recoverInterruptedSignup の確認の間に所属を作っていることがある。
+  if (ALLOW_SELF_SERVE_TENANT_RECOVERY) {
+    await recoverInterruptedSignup(sessionUser);
     const recovered = await findActiveMembership(sessionUser.id);
     if (recovered) {
       return recovered;

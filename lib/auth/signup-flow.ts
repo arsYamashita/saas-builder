@@ -91,7 +91,7 @@ async function ensureTenantForUser(
     displayName: string;
     mode: "signup" | "recovery";
   }
-): Promise<SignupTenant> {
+): Promise<{ tenant: SignupTenant; created: boolean }> {
   const { data: existing, error: existingError } = await supabase
     .from("tenant_users")
     .select("tenant_id, tenants(*)")
@@ -112,7 +112,7 @@ async function ensureTenantForUser(
     | null
     | undefined;
   if (existingTenant) {
-    return existingTenant;
+    return { tenant: existingTenant, created: false };
   }
 
   const resolvedName = tenantName.trim() || displayName.trim() || "workspace";
@@ -138,11 +138,14 @@ async function ensureTenantForUser(
       console.warn(
         "[signup] ensure_signup_tenant is missing; falling back to separate inserts until migration 0020 is applied"
       );
-      return insertTenantWithoutRpc(supabase, {
-        userId,
-        name: resolvedName,
-        slug: tenantSlug,
-      });
+      return {
+        tenant: await insertTenantWithoutRpc(supabase, {
+          userId,
+          name: resolvedName,
+          slug: tenantSlug,
+        }),
+        created: true,
+      };
     }
     throw new Error(`Failed to create tenant: ${rpcError.message}`);
   }
@@ -153,12 +156,15 @@ async function ensureTenantForUser(
   }
 
   return {
-    id: row.tenant_id,
-    name: row.tenant_name,
-    slug: row.tenant_slug,
-    owner_user_id: row.owner_user_id,
-    plan_type: row.plan_type,
-    status: row.tenant_status,
+    tenant: {
+      id: row.tenant_id,
+      name: row.tenant_name,
+      slug: row.tenant_slug,
+      owner_user_id: row.owner_user_id,
+      plan_type: row.plan_type,
+      status: row.tenant_status,
+    },
+    created: row.created === true,
   };
 }
 
@@ -248,8 +254,9 @@ export async function recoverInterruptedSignup(user: {
     return false;
   }
 
-  const displayName =
-    user.displayName?.trim() || user.email.split("@")[0] || "workspace";
+  // displayName は認証のメタデータから来るので、文字列でないこともある。
+  const metaName = typeof user.displayName === "string" ? user.displayName.trim() : "";
+  const displayName = metaName || user.email.split("@")[0] || "workspace";
   try {
     await runSignupFlow({
       userId: user.id,
@@ -301,14 +308,17 @@ export async function runSignupFlow({
     throw new Error(`Failed to upsert user profile: ${userError.message}`);
   }
 
-  const tenant = await ensureTenantForUser(supabase, {
+  const { tenant, created } = await ensureTenantForUser(supabase, {
     userId,
     tenantName,
     displayName,
     mode,
   });
 
-  if (affiliateCode) {
+  // 紹介の記録は、この呼び出しでテナントを作ったときだけにする。登録の API は
+  // パスワードを確かめる前にここを通るので、すでに登録済みのメールアドレスで
+  // 送り直された場合に、その人のテナントへ紹介を書き込ませない。
+  if (affiliateCode && created) {
     const affiliate = await findAffiliateByCode(tenant.id, affiliateCode);
 
     if (affiliate) {
